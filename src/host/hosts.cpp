@@ -11,6 +11,7 @@
 #include <fstream>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <vector>
@@ -576,9 +577,10 @@ AnchorState anchorState(HWND target, const Selection& original) noexcept {
     return AnchorState::Unverified;
 }
 std::vector<RECT> officeHighlightRects(HWND target, const wstring& path,
-                                       const std::vector<Selection>& notes, std::stop_token cancel) {
+                                       const std::vector<Selection>& notes, std::stop_token cancel,
+                                       std::vector<WordLine>* lines) {
     Apartment apartment;
-    return savedOfficeRects(target, path, notes, cancel);
+    return savedOfficeRects(target, path, notes, cancel, lines);
 }
 bool revealOffice(HWND target, const Selection& original) noexcept {
     try {

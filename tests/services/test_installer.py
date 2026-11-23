@@ -111,8 +111,9 @@ class InstallerTest(unittest.TestCase):
                     self.assertNotIn('..',Path(entry.filename).parts)
                 bundle.extractall(self.base/'解压')
             pkg=self.base/'解压'/archive.stem
-            for document in ['README.md','docs/user/快速上手.md','docs/acceptance.md','docs/images/sidebar.png',
-                             'docs/images/reading-toolbar.png']:
+            for document in ['README.md','docs/user/快速上手.md','docs/user/使用教程.md','docs/acceptance.md',
+                             'docs/images/sidebar.png','docs/images/reading-toolbar.png',
+                             'docs/images/guide.png','docs/images/settings.png']:
                 self.assertEqual((pkg/document).read_bytes(),(ROOT/document).read_bytes())
         else:
             pkg=Path(os.environ['VOICE_REVIEW_TEST_PORTABLE'])

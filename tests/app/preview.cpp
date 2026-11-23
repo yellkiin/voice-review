@@ -3,22 +3,38 @@
 #include "store.hpp"
 #include <QApplication>
 #include <QDir>
+#include <QDialog>
 #include <QFile>
 #include <QFileInfo>
 #include <QImage>
 #include <QSettings>
+#include <QPushButton>
+#include <QTabWidget>
 #include <QStyleHints>
 #include <QTemporaryDir>
 #include <QTimer>
 #include <cstdio>
 #include <vector>
 
+class PreviewWindows : public QObject {
+    bool eventFilter(QObject* object, QEvent* event) override {
+        if (event->type() == QEvent::Polish)
+            if (auto* dlg = qobject_cast<QDialog*>(object))
+                dlg->setAttribute(Qt::WA_DontShowOnScreen, true);
+        return false;
+    }
+};
+
 int main(int argc, char** argv) {
     QApplication app(argc, argv);
-    if (app.arguments().size() != 2) {
-        std::fprintf(stderr, "Usage: sidebar_preview <output.png>\n");
+    const auto page = app.arguments().value(2, "sidebar");
+    if (app.arguments().size() < 2 || app.arguments().size() > 3 ||
+        !QStringList{"sidebar", "settings", "guide"}.contains(page)) {
+        std::fprintf(stderr, "Usage: sidebar_preview <output.png> [sidebar|settings|guide]\n");
         return 2;
     }
+    PreviewWindows windows;
+    app.installEventFilter(&windows);
     const QString output = QFileInfo(app.arguments().at(1)).absoluteFilePath();
     QTemporaryDir project;
     if (!project.isValid())
@@ -36,7 +52,8 @@ int main(int argc, char** argv) {
             Store db(project.path());
             const QString doc = project.filePath("实验报告初稿.md");
             QFile source(doc);
-            const QByteArray draft = QStringLiteral("# 实验结果\n重复测量三次\n横轴为采样时间\n").toUtf8();
+            const QByteArray draft =
+                QStringLiteral("# 实验结果\n重复测量三次\n横轴为采样时间\n").toUtf8();
             if (!source.open(QIODevice::WriteOnly) || source.write(draft) != draft.size())
                 return 1;
             source.close();
@@ -61,12 +78,23 @@ int main(int argc, char** argv) {
         Sidebar sidebar(project.path());
         sidebar.setAttribute(Qt::WA_DontShowOnScreen, true);
         sidebar.show();
+        QWidget* subject = &sidebar;
+        if (page != "sidebar") {
+            auto* button =
+                sidebar.findChild<QPushButton*>(page == "guide" ? "openGuide" : "openSettings");
+            button->click();
+            subject = sidebar.findChild<QDialog*>(page == "guide" ? "usageGuide" : "settingsDialog");
+            if (!subject)
+                return 1;
+            if (page == "settings")
+                subject->findChild<QTabWidget*>("settingsTabs")->setCurrentIndex(1);
+        }
         QTimer::singleShot(200, &sidebar, [&] {
             // Qt renders this QWidget and its children. No screen or host window is sampled.
-            const QImage image = sidebar.grab().toImage();
+            const QImage image = subject->grab().toImage();
             const bool ok = QDir().mkpath(QFileInfo(output).absolutePath()) && !image.isNull() &&
                             image.save(output, "PNG");
-            std::fprintf(ok ? stdout : stderr, "%s sidebar PNG (%d x %d)\n", ok ? "Saved" : "Failed",
+            std::fprintf(ok ? stdout : stderr, "%s PNG (%d x %d)\n", ok ? "Saved" : "Failed",
                          image.width(), image.height());
             app.exit(ok ? 0 : 1);
         });

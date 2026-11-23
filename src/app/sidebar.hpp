@@ -19,6 +19,8 @@ class QTextEdit;
 class QToolButton;
 class QMenu;
 class PdfReader;
+class SettingsDialog;
+class GuideDialog;
 namespace voice {
 class HostHighlights;
 }
@@ -45,6 +47,7 @@ class Sidebar : public QWidget {
     std::unique_ptr<Follower> follower_;
     std::unique_ptr<voice::HostHighlights> highlights_;
     QPointer<PdfReader> pdf_;
+    QPointer<GuideDialog> guide_;
     std::optional<voice::Selection> frozen_;
     bool codeSetupAttempted_ = false, codeSetupRunning_ = false, waitingForCode_ = false;
     quint64 selectionGeneration_ = 0, operation_ = 0;
@@ -64,7 +67,12 @@ class Sidebar : public QWidget {
     QSystemTrayIcon* tray_;
     QMenu* menu_;
     QSettings settings_;
+    QPointer<SettingsDialog> settingsPanel_;
+    int shortcutId_ = 1;
+    bool shortcutRegistered_ = false;
+    unsigned shortcutMods_{}, shortcutKey_{};
     void buildUi();
+    void showHelp(const QString& topic = {}, QWidget* owner = nullptr);
     void applyTheme();
     void syncToolbar();
     void updateControls();
@@ -96,10 +104,11 @@ class Sidebar : public QWidget {
     void play();
     void changeNote(bool restore);
     void startInput(const QString& id);
-    void setShortcut();
+    QString registerShortcut(unsigned mods, unsigned key);
+    void settingsStatus(const QString& message);
     void rebind();
     void goTo();
-    void setup(QString action);
+    void setup(const QString& action, const QString& model);
     void editSettings();
     void guard(std::function<void()>);
     std::optional<Note> current() const;

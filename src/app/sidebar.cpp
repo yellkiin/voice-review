@@ -1,10 +1,12 @@
 #include "sidebar.hpp"
+#include "settings.hpp"
+#include "guide.hpp"
+#include <QShortcut>
 #include "pdf/reader.hpp"
 #include "host/highlights.hpp"
 #include <QApplication>
 #include <QCloseEvent>
 #include <QCursor>
-#include <QClipboard>
 #include <QComboBox>
 #include <QDateTime>
 #include <QDesktopServices>
@@ -13,9 +15,7 @@
 #include <QFileInfo>
 #include <QHBoxLayout>
 #include <QInputDialog>
-#include <QKeySequenceEdit>
 #include <QDialog>
-#include <QDialogButtonBox>
 #include <QLabel>
 #include <QListWidget>
 #include <QMenu>
@@ -112,10 +112,12 @@ Sidebar::Sidebar(QString project) : db_(project), jobs_(this, project) {
     clock_.setInterval(250);
     connect(&openTimer_, &QTimer::timeout, this, [this] { foreground(GetForegroundWindow()); });
     openTimer_.setInterval(250);
-    if (!RegisterHotKey(handle, 1,
-                        settings_.value("hotMods", MOD_ALT | MOD_CONTROL).toUInt() | MOD_NOREPEAT,
-                        settings_.value("hotKey", 74).toUInt()))
-        status("快捷键已被占用，可在“更多”中更改");
+    shortcutMods_ = settings_.value("hotMods", MOD_ALT | MOD_CONTROL).toUInt();
+    shortcutKey_ = settings_.value("hotKey", int('J')).toUInt();
+    shortcutRegistered_ =
+        RegisterHotKey(handle, shortcutId_, shortcutMods_ | MOD_NOREPEAT, shortcutKey_);
+    if (!shortcutRegistered_)
+        status("快捷键已被占用，可在「设置 → 录音与快捷键」中更改");
     gestureTimer_.setInterval(85);
     connect(&gestureTimer_, &QTimer::timeout, this, [this] {
         if (!host_ || GetAncestor(GetForegroundWindow(), GA_ROOT) != host_) {
@@ -151,7 +153,8 @@ Sidebar::~Sidebar() {
         disconnect(pdf_, nullptr, this, nullptr);
         delete pdf_.data();
     }
-    UnregisterHotKey(reinterpret_cast<HWND>(winId()), 1);
+    if (shortcutRegistered_)
+        UnregisterHotKey(reinterpret_cast<HWND>(winId()), shortcutId_);
     PlaySoundW(nullptr, nullptr, 0);
     QFile::remove(db_.root() + "/tmp/playback.wav");
 }
@@ -193,7 +196,14 @@ void Sidebar::buildUi() {
     heading->installEventFilter(this);
     top->addWidget(heading);
     top->addStretch();
-    auto* open = button("打开", top);
+    auto* settingsButton = button("设置", top);
+    settingsButton->setObjectName("openSettings");
+    connect(settingsButton, &QPushButton::clicked, this, [this] { guard([this] { editSettings(); }); });
+    auto* help = button("帮助", top);
+    help->setObjectName("openGuide");
+    help->setToolTip("使用教程（F1）");
+    connect(help, &QPushButton::clicked, this, [this] { showHelp(); });
+    new QShortcut(QKeySequence(Qt::Key_F1), this, [this] { showHelp(); });
     auto* fold = button("收起", top);
     fold->setObjectName("foldToolbar");
     fold->setToolTip("收起为悬浮录音栏");
@@ -203,10 +213,8 @@ void Sidebar::buildUi() {
     more->setText("更多");
     more->setMenu(menu_);
     more->setPopupMode(QToolButton::InstantPopup);
-    top->addWidget(more);
     bounds->addLayout(top);
     auto run = [this](auto f) { return [this, f] { guard([this, f] { (this->*f)(); }); }; };
-    connect(open, &QPushButton::clicked, this, run(&Sidebar::chooseFile));
     menu_->addAction("绑定已打开的窗口…", this, run(&Sidebar::chooseWindow));
     file_ = new QLabel("打开文件或绑定正在编辑的窗口");
     file_->setObjectName("muted");
@@ -214,7 +222,13 @@ void Sidebar::buildUi() {
     bounds->addWidget(file_);
     docs_ = new QComboBox;
     docs_->setAccessibleName("已审阅文档");
-    bounds->addWidget(docs_);
+    docs_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+    auto* files = new QHBoxLayout;
+    files->addWidget(docs_, 1);
+    auto* open = button("打开", files);
+    connect(open, &QPushButton::clicked, this, run(&Sidebar::chooseFile));
+    files->addWidget(more);
+    bounds->addLayout(files);
     connect(docs_, &QComboBox::activated, this, [this](int i) {
         if (!recording_.isEmpty()) {
             status("请先结束当前录音，再切换文档");
@@ -275,6 +289,7 @@ void Sidebar::buildUi() {
     connect(find, &QPushButton::clicked, this, run(&Sidebar::goTo));
     bounds->addWidget(new QLabel("原始转写"));
     auto* area = new QScrollArea;
+    area->setObjectName("transcriptPane");
     area->setWidgetResizable(true);
     area->setMaximumHeight(85);
     area->setMinimumHeight(28);
@@ -303,7 +318,6 @@ void Sidebar::buildUi() {
     status_->setObjectName("muted");
     status_->setMaximumHeight(48);
     bounds->addWidget(status_);
-    menu_->addAction("转写设置…", this, run(&Sidebar::editSettings));
     menu_->addAction("取消后台任务", this, [this] {
         if (working_) {
             jobs_.cancel();
@@ -311,38 +325,10 @@ void Sidebar::buildUi() {
         }
     });
     menu_->addAction("读取当前选区", this, [this] { requestSelection(); });
-    menu_->addAction("安装 VS Code 适配", this, &Sidebar::installCodeBridge);
-    menu_->addAction("连接 MATLAB 编辑器…", this, [this] {
-        auto bridge = QDir(QCoreApplication::applicationDirPath())
-                          .absoluteFilePath("bridges/matlab")
-                          .replace("'", "''");
-        auto cmd = "addpath('" + bridge + "'); voice_review_bridge";
-        auto reply = QMessageBox::question(this, "连接 MATLAB",
-                                           "将下面的命令复制到当前 MATLAB 命令窗口运行：\n\n" + cmd +
-                                               "\n\n复制命令？");
-        if (reply == QMessageBox::Yes)
-            QApplication::clipboard()->setText(cmd);
-    });
-    menu_->addAction("批注快捷键…", this, run(&Sidebar::setShortcut));
     menu_->addAction("收起贴边栏", this, [this] {
         if (follower_)
             follower_->fold();
     });
-    menu_->addAction("录音输入模式…", this, [this] {
-        if (!recording_.isEmpty()) {
-            status("当前录音结束后可切换输入模式");
-            return;
-        }
-        QStringList modes = {"Windows 兼容输入", "WASAPI 严格检测"};
-        bool ok = false;
-        auto mode = QInputDialog::getItem(
-            this, "录音输入", "系统默认麦克风", modes,
-            settings_.value("audioMode", "compatible") == "compatible" ? 0 : 1, false, &ok);
-        if (ok)
-            settings_.setValue("audioMode", mode == modes.front() ? "compatible" : "wasapi");
-    });
-    menu_->addAction("一键安装本地识别", this, [this] { setup("InstallLocal"); });
-    menu_->addAction("设置 DeepSeek 密钥…", this, [this] { setup("SetKey"); });
     menu_->addSeparator();
     menu_->addAction("原稿复制到修订稿", this, [this] {
         if (auto n = current())
@@ -449,6 +435,19 @@ void Sidebar::buildUi() {
     applyTheme();
     connect(qApp->styleHints(), &QStyleHints::colorSchemeChanged, this, [this] { applyTheme(); });
 }
+void Sidebar::showHelp(const QString& topic, QWidget* owner) {
+    if (!owner)
+        owner = this;
+    if (guide_ && guide_->parentWidget() != owner)
+        delete guide_.data();
+    if (!guide_)
+        guide_ = new GuideDialog(owner);
+    guide_->openTopic(topic);
+    guide_->show();
+    guide_->raise();
+    guide_->activateWindow();
+}
+
 void Sidebar::applyTheme() {
     const bool dark = qApp->styleHints()->colorScheme() == Qt::ColorScheme::Dark;
     const QString bg = dark ? "#1C222C" : "#F7F8FB", surface = dark ? "#252D39" : "#FFFFFF",
@@ -485,7 +484,7 @@ void Sidebar::applyTheme() {
                 "solid %4} "
                 "QListWidget,QTextEdit,QScrollArea{background:%3;border:1px solid "
                 "%4;border-radius:6px;padding:4px} "
-                "QScrollArea QLabel{background:%3} QListWidget::item{padding:5px 4px} "
+                "QScrollArea#transcriptPane QLabel{background:%3} QListWidget::item{padding:5px 4px} "
                 "QListWidget::item:selected{background:%5;color:%1;border-radius:4px} "
                 "QPushButton:focus,QToolButton:focus,QTextEdit:focus{border-color:#4779CB}")
             .arg(ink, muted, surface, line, selected));
@@ -726,36 +725,38 @@ void Sidebar::syncHighlights() {
     highlights_->set(host_, document_.toStdWString(), std::move(marks));
 }
 void Sidebar::installCodeBridge() {
-    if (codeSetupRunning_)
+    if (codeSetupRunning_) {
+        settingsStatus("正在安装 VS Code 适配…");
         return;
+    }
     codeSetupAttempted_ = true;
     const auto root = QCoreApplication::applicationDirPath();
     const auto script = QDir(root).filePath("scripts/install-editor.ps1");
     if (!QFileInfo::exists(script)) {
-        status("便携包中缺少 VS Code 适配安装组件");
+        settingsStatus("便携包中缺少 VS Code 适配安装组件");
         return;
     }
     codeSetupRunning_ = true;
-    status("正在连接 VS Code · 安装本地选区适配");
+    settingsStatus("正在连接 VS Code · 安装本地选区适配");
     auto* installer = new QProcess(this);
     installer->setCreateProcessArgumentsModifier(
         [](QProcess::CreateProcessArguments* a) { a->flags |= CREATE_NO_WINDOW; });
     connect(installer, &QProcess::errorOccurred, this, [this, installer](QProcess::ProcessError err) {
         if (err == QProcess::FailedToStart) {
             codeSetupRunning_ = false;
-            status("无法启动 VS Code 适配安装 · " + installer->errorString());
+            settingsStatus("无法启动 VS Code 适配安装 · " + installer->errorString());
             installer->deleteLater();
         }
     });
     connect(installer, &QProcess::finished, this, [this, installer](int code, QProcess::ExitStatus) {
         codeSetupRunning_ = false;
         if (code == 0) {
-            if (waitingForCode_ || recording_.isEmpty())
-                status("VS Code 适配已就绪，如仍待连接，请重新加载编辑器窗口");
+            if (settingsPanel_ || waitingForCode_ || recording_.isEmpty())
+                settingsStatus("VS Code 适配已就绪，如仍待连接，请重新加载编辑器窗口");
             selectionTimer_.start();
         } else {
-            status("VS Code 适配安装失败 · " +
-                   QString::fromLocal8Bit(installer->readAllStandardError()).right(180));
+            settingsStatus("VS Code 适配安装失败 · " +
+                           QString::fromLocal8Bit(installer->readAllStandardError()).right(180));
         }
         installer->deleteLater();
     });
@@ -1363,72 +1364,66 @@ void Sidebar::rebind() {
     refresh(n->id);
     status("已记录新的绑定位置");
 }
-void Sidebar::setShortcut() {
-    QDialog dlg(this);
-    dlg.setWindowTitle("批注快捷键");
-    auto* layout = new QVBoxLayout(&dlg);
-    layout->addWidget(new QLabel("按下一个带 Ctrl、Alt 或 Shift 的字母快捷键"));
-    auto* edit = new QKeySequenceEdit;
-    edit->setMaximumSequenceLength(1);
-    layout->addWidget(edit);
-    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
-    layout->addWidget(buttons);
-    connect(buttons, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
-    connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
-    if (dlg.exec() != QDialog::Accepted || edit->keySequence().isEmpty())
-        return;
-    auto k = edit->keySequence()[0];
-    auto key = unsigned(k.key());
-    auto flags = k.keyboardModifiers();
-    unsigned mods = (flags.testFlag(Qt::ControlModifier) ? MOD_CONTROL : 0) |
-                    (flags.testFlag(Qt::AltModifier) ? MOD_ALT : 0) |
-                    (flags.testFlag(Qt::ShiftModifier) ? MOD_SHIFT : 0);
-    if (!mods || key < 'A' || key > 'Z') {
-        status("请选择带修饰键的英文字母");
-        return;
-    }
-    auto w = reinterpret_cast<HWND>(winId());
-    auto oldKey = settings_.value("hotKey", 74).toUInt(),
-         oldMods = settings_.value("hotMods", MOD_ALT | MOD_CONTROL).toUInt();
-    UnregisterHotKey(w, 1);
-    if (!RegisterHotKey(w, 1, mods | MOD_NOREPEAT, key)) {
-        RegisterHotKey(w, 1, oldMods | MOD_NOREPEAT, oldKey);
-        status("这个快捷键已被占用");
-        return;
-    }
-    settings_.setValue("hotKey", key);
-    settings_.setValue("hotMods", mods);
-    status("已设置 " + edit->keySequence().toString());
+QString Sidebar::registerShortcut(unsigned mods, unsigned key) {
+    if (shortcutRegistered_ && mods == shortcutMods_ && key == shortcutKey_)
+        return {};
+    const auto window = reinterpret_cast<HWND>(winId());
+    const int nextId = shortcutId_ == 1 ? 2 : 1;
+    if (!RegisterHotKey(window, nextId, mods | MOD_NOREPEAT, key))
+        return "这个快捷键已被占用，请换一个组合";
+    if (shortcutRegistered_)
+        UnregisterHotKey(window, shortcutId_);
+    shortcutRegistered_ = true;
+    shortcutId_ = nextId;
+    shortcutMods_ = mods;
+    shortcutKey_ = key;
+    return {};
 }
+
+void Sidebar::settingsStatus(const QString& message) {
+    status(message);
+    if (settingsPanel_)
+        settingsPanel_->report(message);
+}
+
 void Sidebar::editSettings() {
-    bool ok = false;
-    QStringList providers = {"本地免费", "DeepSeek 云端"};
-    auto p = QInputDialog::getItem(this, "转写设置", "识别引擎", providers,
-                                   settings_.value("provider", "local") == "local" ? 0 : 1, false, &ok);
-    if (!ok)
+    if (settingsPanel_) {
+        settingsPanel_->show();
+        settingsPanel_->raise();
+        settingsPanel_->activateWindow();
         return;
-    settings_.setValue("provider", p == providers.front() ? "local" : "deepseek");
-    if (p == providers.front()) {
-        auto m = QInputDialog::getItem(this, "本地模型", "选择多语种模型", {"base", "small"},
-                                       settings_.value("model", "base") == "base" ? 0 : 1, false, &ok);
-        if (ok)
-            settings_.setValue("model", m);
     }
+    SettingsActions actions{[this](unsigned mods, unsigned key) { return registerShortcut(mods, key); },
+                            [this](const QString& model) { setup("InstallLocal", model); },
+                            [this] { setup("SetKey", {}); }, [this] { installCodeBridge(); },
+                            [this](const QString& topic) { showHelp(topic, settingsPanel_); }};
+    settingsPanel_ =
+        new SettingsDialog(settings_, std::move(actions), shortcutMods_, shortcutKey_, this);
+    settingsPanel_->setAttribute(Qt::WA_DeleteOnClose);
+    if (!shortcutRegistered_ && !registerShortcut(shortcutMods_, shortcutKey_).isEmpty())
+        settingsPanel_->report("当前快捷键已被占用，可在「录音与快捷键」中更换组合");
+    connect(settingsPanel_, &QDialog::accepted, this, [this] { status("设置已保存"); });
+    settingsPanel_->open();
 }
-void Sidebar::setup(QString action) {
+
+void Sidebar::setup(const QString& action, const QString& model) {
     if (working_) {
-        status("请等待当前任务完成");
+        settingsStatus("请等待当前任务完成");
         return;
     }
     working_ = true;
     display();
-    status(action == "InstallLocal" ? "正在安装本地模型…" : "正在打开凭据设置…");
-    jobs_.settings(action, settings_.value("model", "base").toString(), [this](bool ok, auto msg) {
+    const bool local = action == "InstallLocal";
+    settingsStatus(local ? QString("正在安装 %1 模型…").arg(model) : "正在打开凭据设置…");
+    jobs_.settings(action, model, [this, model, local](bool ok, const QString& msg) {
         working_ = false;
         display();
-        status(ok ? "设置已保存" : msg);
+        settingsStatus(
+            ok ? (local ? QString("%1 模型已就绪，可以离线转写").arg(model) : "DeepSeek 密钥已保存")
+               : msg);
     });
 }
+
 void Sidebar::transcribe() {
     auto n = current();
     if (!n || n->end <= n->start || working_)
@@ -1441,7 +1436,6 @@ void Sidebar::transcribe() {
     if (!ok)
         return;
     QString provider = choice == choices.front() ? "local" : "deepseek";
-    settings_.setValue("provider", provider);
     working_ = true;
     display();
     status("正在转写 " + ts(n->end - n->start) + "…");
@@ -1531,9 +1525,12 @@ bool Sidebar::nativeEvent(const QByteArray& type, void* ptr, qintptr* result) {
         *result = 0;
         return true;
     }
-    if (m->message == WM_HOTKEY && m->wParam == 1) {
-        if ((host_ && GetAncestor(GetForegroundWindow(), GA_ROOT) == host_) || pendingClip_ ||
-            !clip_.isEmpty())
+    if (m->message == WM_HOTKEY && int(m->wParam) == shortcutId_) {
+        const bool editingShortcut =
+            settingsPanel_ && settingsPanel_->captureRegisteredShortcut(shortcutMods_, shortcutKey_);
+        if (!editingShortcut && !QApplication::activeModalWidget() &&
+            ((host_ && GetAncestor(GetForegroundWindow(), GA_ROOT) == host_) || pendingClip_ ||
+             !clip_.isEmpty()))
             guard([this] { toggleClip(); });
         *result = 0;
         return true;

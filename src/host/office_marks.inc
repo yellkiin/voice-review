@@ -27,56 +27,102 @@ bool sheetMatches(const Value& sheet, const wstring& location) {
     return cut != wstring::npos && location.substr(0, cut) == str(sheet, L"Name");
 }
 
-bool wordBox(const Value& window, const Value& range, RECT& box) {
-    wchar_t name[] = L"GetPoint";
-    wchar_t* key = name;
-    DISPID id;
-    auto* win = window.object();
-    if (FAILED(win->GetIDsOfNames(IID_NULL, &key, 1, LOCALE_USER_DEFAULT, &id)))
-        return false;
-    LONG x{}, y{}, width{}, height{};
-    Value args[5];
-    VariantCopy(&args[0], const_cast<Value*>(&range));
-    LONG* outputs[] = {&height, &width, &y, &x};
-    for (int i = 0; i < 4; ++i) {
-        args[i + 1].vt = VT_BYREF | VT_I4;
-        args[i + 1].plVal = outputs[i];
-    }
-    DISPPARAMS params{args, nullptr, 5, 0};
-    EXCEPINFO error{};
-    auto hr = win->Invoke(id, IID_NULL, LOCALE_USER_DEFAULT, DISPATCH_METHOD, &params, nullptr, &error,
-                          nullptr);
-    SysFreeString(error.bstrSource);
-    SysFreeString(error.bstrDescription);
-    SysFreeString(error.bstrHelpFile);
-    if (FAILED(hr) || width <= 0 || height <= 0)
-        return false;
-    box = {x, y, x + width, y + height};
-    return true;
-}
 Value wordRange(const Value& doc, long a, long b) {
     auto range = prop(doc, L"Content");
     method(range, L"SetRange", {a, b});
     return range;
 }
-void wordLines(const Value& win, const Value& doc, long a, long b, std::vector<RECT>& boxes, int& budget,
-               const std::stop_token& cancel) {
-    if (a >= b || budget-- <= 0 || cancel.stop_requested())
-        return;
-    RECT first{}, last{}, both{};
-    bool start = wordBox(win, wordRange(doc, a, a + 1), first);
-    bool end = wordBox(win, wordRange(doc, b - 1, b), last);
-    if (!start && !end && b - a < 32)
-        return;
-    if (start && end && first.top == last.top && wordBox(win, wordRange(doc, a, b), both)) {
-        boxes.push_back(both);
-    } else if (b - a > 1) {
+// Word's GetPoint measures a document Range without selecting it. All rectangles in a
+// frame share one scratch Range; SetRange sets absolute offsets before each measurement.
+class WordLineGeometry {
+    const Value& window_;
+    Value range_;
+    DISPID setRange_, getPoint_, visible_;
+    long firstStart_{}, firstEnd_{};
+    std::vector<WordLine>* lines_;
+
+    static DISPID member(const Value& object, const wchar_t* name) {
+        auto key = const_cast<wchar_t*>(name);
+        DISPID id = DISPID_UNKNOWN;
+        object.object()->GetIDsOfNames(IID_NULL, &key, 1, LOCALE_USER_DEFAULT, &id);
+        return id;
+    }
+    static bool invoke(const Value& object, DISPID id, WORD flags, DISPPARAMS& args,
+                       Value* out = nullptr) {
+        EXCEPINFO error{};
+        auto hr = object.object()->Invoke(id, IID_NULL, LOCALE_USER_DEFAULT, flags, &args, out, &error,
+                                          nullptr);
+        SysFreeString(error.bstrSource);
+        SysFreeString(error.bstrDescription);
+        SysFreeString(error.bstrHelpFile);
+        return SUCCEEDED(hr);
+    }
+    bool position(long a, long b) {
+        Value ends[]{Value(b), Value(a)};
+        DISPPARAMS args{ends, nullptr, 2, 0};
+        return invoke(range_, setRange_, DISPATCH_METHOD, args);
+    }
+    bool box(RECT& rect) {
+        long x{}, y{}, width{}, height{};
+        VARIANTARG args[5]{};
+        // Borrow the Range dispatch for the synchronous Invoke.
+        args[0].vt = VT_DISPATCH;
+        args[0].pdispVal = range_.object();
+        long* outputs[] = {&height, &width, &y, &x};
+        for (int i = 0; i < 4; ++i) {
+            args[i + 1].vt = VT_BYREF | VT_I4;
+            args[i + 1].plVal = outputs[i];
+        }
+        DISPPARAMS parameters{args, nullptr, 5, 0};
+        if (!invoke(window_, getPoint_, DISPATCH_METHOD, parameters) || width <= 0 || height <= 0)
+            return false;
+        rect = {x, y, x + width, y + height};
+        return true;
+    }
+    bool offscreen() {
+        DISPPARAMS empty{};
+        Value visible;
+        return visible_ != DISPID_UNKNOWN &&
+               invoke(range_, visible_, DISPATCH_PROPERTYGET, empty, &visible) && visible.number() == 0;
+    }
+
+  public:
+    WordLineGeometry(const Value& window, const Value& document, std::vector<WordLine>* lines)
+        : window_(window), range_(prop(document, L"Content")), setRange_(member(range_, L"SetRange")),
+          getPoint_(member(window, L"GetPoint")), visible_(member(range_, L"TextVisibleOnScreen")),
+          lines_(lines) {}
+    void append(long a, long b, std::vector<RECT>& boxes, int& budget, const std::stop_token& cancel) {
+        if (a >= b || budget-- <= 0 || cancel.stop_requested() || !position(a, b))
+            return;
+        RECT whole{}, first{};
+        if (box(whole)) {
+            if (b - a == 1 || (position(a, a + 1) && box(first) && whole.top == first.top &&
+                               whole.bottom == first.bottom)) {
+                if (boxes.empty()) {
+                    firstStart_ = a;
+                    firstEnd_ = b;
+                }
+                boxes.push_back(whole);
+                if (lines_)
+                    lines_->push_back({a, b, whole});
+                return;
+            }
+        } else if (b - a == 1 || offscreen()) {
+            return;
+        }
         long middle = a + (b - a) / 2;
-        wordLines(win, doc, a, middle, boxes, budget, cancel);
-        wordLines(win, doc, middle, b, boxes, budget, cancel);
-    } else if (start)
-        boxes.push_back(first);
-}
+        append(a, middle, boxes, budget, cancel);
+        append(middle, b, boxes, budget, cancel);
+    }
+    bool consistent(const std::vector<RECT>& boxes) {
+        if (boxes.size() < 2)
+            return true;
+        RECT current{};
+        // A wheel tick can land between native calls. Publish one viewport's
+        // rectangles together, including when Word wraps a note over several lines.
+        return position(firstStart_, firstEnd_) && box(current) && EqualRect(&boxes.front(), &current);
+    }
+};
 RECT screenBox(const Value& window, long x, long y, long width, long height) {
     auto px = [&](long v) { return prop(window, L"PointsToScreenPixelsX", {v}).number(); };
     auto py = [&](long v) { return prop(window, L"PointsToScreenPixelsY", {v}).number(); };
@@ -142,8 +188,10 @@ void slideBoxes(const Value& win, const Value& slide, const std::vector<long>& p
     }
 }
 std::vector<RECT> savedOfficeRects(HWND target, const wstring& path, const std::vector<Selection>& notes,
-                                   const std::stop_token& cancel) {
+                                   const std::stop_token& cancel, std::vector<WordLine>* lines) {
     std::vector<RECT> result;
+    if (lines)
+        lines->clear();
     if (!target || !IsWindow(target) || !IsWindowVisible(target) || IsIconic(target) || notes.empty())
         return result;
     auto exe = lower(fs::path(imagePath(pid(target))).filename().wstring());
@@ -167,6 +215,9 @@ std::vector<RECT> savedOfficeRects(HWND target, const wstring& path, const std::
     auto doc = kind == L'w' ? view : kind == L'x' ? prop(view, L"Parent") : prop(win, L"Presentation");
     if (lower(docPath(doc)) != lower(fs::path(path).make_preferred().wstring()) || !num(doc, L"Saved"))
         return result;
+    std::optional<WordLineGeometry> word;
+    if (kind == L'w')
+        word.emplace(win, doc, lines);
     for (const auto& n : notes) {
         if (cancel.stop_requested())
             return {};
@@ -176,7 +227,7 @@ std::vector<RECT> savedOfficeRects(HWND target, const wstring& path, const std::
         try {
             if (kind == L'w') {
                 int budget = 128;
-                wordLines(win, doc, pos[0], pos[1], result, budget, cancel);
+                word->append(pos[0], pos[1], result, budget, cancel);
             } else if (kind == L'x') {
                 if (sheetMatches(view, n.location))
                     excelBoxes(win, view, pos, result);
@@ -185,7 +236,8 @@ std::vector<RECT> savedOfficeRects(HWND target, const wstring& path, const std::
         } catch (const std::runtime_error&) { /* An offscreen range has no screen geometry. */
         }
     }
-    if (!num(doc, L"Saved") || savedFileStamp(path, cancel) != stamp)
+    if ((word && !word->consistent(result)) || !num(doc, L"Saved") ||
+        savedFileStamp(path, cancel) != stamp)
         result.clear();
     return result;
 }

@@ -24,9 +24,14 @@ bool revealCandidate(HWND target, const Selection& original) noexcept;
 enum class AnchorState { Verified, Unverified, Deleted };
 // Historical identity only. Verified does not authorize automatic navigation.
 AnchorState anchorState(HWND target, const Selection& original) noexcept;
+struct WordLine {
+    long first, last;
+    RECT box;
+};
 // Screen pixels from the saved Office view. These calls leave the host selection unchanged.
 std::vector<RECT> officeHighlightRects(HWND target, const std::wstring& path,
-                                       const std::vector<Selection>& notes, std::stop_token cancel = {});
+                                       const std::vector<Selection>& notes, std::stop_token cancel = {},
+                                       std::vector<WordLine>* wordLines = nullptr);
 int setCodeHighlights(HWND target, const std::wstring& path, const std::vector<Selection>& notes);
 bool revealOffice(HWND target, const Selection& original) noexcept;
 bool revealSource(HWND target, const Selection& original) noexcept;

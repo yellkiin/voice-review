@@ -12,8 +12,21 @@ $stateFile=Join-Path $homeDir 'install-state.json'
 $regPath='Software\Microsoft\Windows\CurrentVersion\Uninstall\'+$RegistrationName
 $utf8=[Text.UTF8Encoding]::new($false)
 
+function Open-UninstallFile([string]$File,[IO.FileAccess]$Access='ReadWrite',[IO.FileShare]$Share='Delete') {
+    $elapsed=[Diagnostics.Stopwatch]::StartNew()
+    while ($true) {
+        try { return [IO.File]::Open($File,'Open',$Access,$Share) }
+        catch [IO.IOException] {
+            if (($_.Exception.GetBaseException().HResult -band 65535) -notin 32,33) { throw }
+            if ($elapsed.ElapsedMilliseconds -ge 2000) { throw ('请关闭占用安装文件的程序后重试：'+[IO.Path]::GetFileName($File)) }
+            Start-Sleep -Milliseconds 100
+        }
+    }
+}
 function Get-FileDigest([string]$File) {
-    $reader=[IO.File]::OpenRead($File)
+    $reader=if ($Action -eq 'Uninstall') {
+        Open-UninstallFile $File 'Read' ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
+    } else { [IO.File]::OpenRead($File) }
     $algo=[Security.Cryptography.SHA256]::Create()
     try { return [BitConverter]::ToString($algo.ComputeHash($reader)).Replace('-','').ToLowerInvariant() }
     finally { $algo.Dispose(); $reader.Dispose() }
@@ -81,6 +94,7 @@ function Set-Launchers([string]$VersionDir,[string]$Version) {
 $mutex=[Threading.Mutex]::new($false,('Local\'+$RegistrationName+'-installer'))
 $held=$false
 $stage=$null
+$leases=[Collections.Generic.List[IO.FileStream]]::new()
 try {
     try {$held=$mutex.WaitOne(0)} catch [Threading.AbandonedMutexException] {$held=$true}
     if (!$held) { throw '另一项安装操作正在运行。' }
@@ -120,7 +134,6 @@ try {
         Write-Output ('已安装 '+$manifest.version+'　'+$versionDir)
     } else {
         if (!$state) { Write-Output '此目录没有已登记的安装。'; return }
-        $files=[Collections.Generic.List[string]]::new()
         $folders=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
         foreach ($id in $state.versions) {
             $versionDir=Get-VersionDirectory $id
@@ -133,28 +146,31 @@ try {
                 $parent=[IO.Path]::GetDirectoryName($file)
                 while($parent -and $parent.Length -gt $versionDir.Length) { [void]$folders.Add($parent); $parent=[IO.Path]::GetDirectoryName($parent) }
                 if (![IO.File]::Exists($file) -or (Get-FileDigest $file) -ne $item.sha256) { continue }
-                try { $check=[IO.File]::Open($file,'Open','Read',[IO.FileShare]::None); $check.Dispose() }
-                catch { throw ('请关闭占用安装文件的程序后重试：'+$item.path) }
-                $files.Add($file)
+                # A running executable can permit an exclusive read. A write-capable
+                # handle detects loaded images and keeps new readers out until deletion.
+                $leases.Add((Open-UninstallFile $file))
             }
-            $files.Add($manifestPath)
+            $leases.Add((Open-UninstallFile $manifestPath))
             [void]$folders.Add($versionDir)
         }
         $link=Join-Path $menu '语音批注.lnk'
         if ([IO.File]::Exists($link)) {
             $shell=New-Object -ComObject WScript.Shell
-            if ($shell.CreateShortcut($link).TargetPath.StartsWith($versionsDir+'\',[StringComparison]::OrdinalIgnoreCase)) { [IO.File]::Delete($link) }
+            if ($shell.CreateShortcut($link).TargetPath.StartsWith($versionsDir+'\',[StringComparison]::OrdinalIgnoreCase)) { $leases.Add((Open-UninstallFile $link)) }
         }
+        $leases.Add((Open-UninstallFile $stateFile))
+        foreach ($file in $leases) { [IO.File]::Delete($file.Name) }
+        foreach ($file in $leases) { $file.Dispose() }
+        $leases.Clear()
         if ($registryOwner -ieq $homeDir) { [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKey($regPath,$false) }
-        foreach($file in $files) { [IO.File]::Delete($file) }
         foreach($folder in ($folders | Sort-Object Length -Descending)) { Remove-EmptyFolder $folder }
-        [IO.File]::Delete($stateFile)
         Remove-EmptyFolder $versionsDir
         Remove-EmptyFolder $homeDir
         Remove-EmptyFolder $menu
         Write-Output '已卸载程序。录音、批注库、个人模型和凭据已保留。'
     }
 } finally {
+    foreach ($file in $leases) { $file.Dispose() }
     if ($stage -and [IO.Directory]::Exists($stage) -and [IO.Path]::GetDirectoryName($stage) -eq $versionsDir) { [IO.Directory]::Delete($stage,$true) }
     if ($Action -eq 'Install' -and ![IO.File]::Exists($stateFile) -and $stage) { Remove-EmptyFolder $versionsDir; Remove-EmptyFolder $homeDir }
     if ($held) { $mutex.ReleaseMutex() }

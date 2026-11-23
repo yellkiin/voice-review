@@ -5,6 +5,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 import uuid
 import zipfile
@@ -39,14 +40,17 @@ class InstallerTest(unittest.TestCase):
         self.menu = self.base / '开始菜单'
         self.reg = 'VoiceReview-Test-' + uuid.uuid4().hex
 
-    def version(self, number):
+    def version(self, number, executable=None):
         folder = self.base / number
         scripts = folder / 'scripts'
         scripts.mkdir(parents=True)
         script = ROOT / 'scripts/install-app.ps1'
         self.assertTrue(script.exists(), 'Missing per-user installer entry')
         shutil.copyfile(script, scripts / script.name)
-        (folder / 'VoiceReview.exe').write_bytes(('fixture:' + number).encode())
+        if executable:
+            shutil.copyfile(executable, folder / 'VoiceReview.exe')
+        else:
+            (folder / 'VoiceReview.exe').write_bytes(('fixture:' + number).encode())
         entries = []
         for path in sorted(folder.rglob('*')):
             if path.is_file():
@@ -95,6 +99,52 @@ class InstallerTest(unittest.TestCase):
         (second.parents[1]/'VoiceReview.exe').write_bytes(b'corrupt')
         self.action(second,'Install',False)
         self.assertEqual((self.destination/'install-state.json').read_bytes(),state)
+
+    def test_uninstall_waits_for_a_short_shared_read(self):
+        script=self.version('0.3.0')
+        self.action(script,'Install')
+        self.addCleanup(self.action,script,'Uninstall')
+        state=json.loads((self.destination/'install-state.json').read_text(encoding='utf-8-sig'))
+        app=self.destination/'versions'/state['active']/'VoiceReview.exe'
+        # Signal from the ready PowerShell host so startup time does not shorten the simulated read.
+        env=dict(os.environ, VR_SCRIPT=str(script), VR_HOME=str(self.destination),
+                 VR_MENU=str(self.menu), VR_REG=self.reg)
+        command="[Console]::WriteLine('ready'); [Console]::Out.Flush(); " \
+                "& $env:VR_SCRIPT -Action Uninstall -InstallDirectory $env:VR_HOME " \
+                "-StartMenuDirectory $env:VR_MENU -RegistrationName $env:VR_REG"
+        with app.open('rb'):
+            proc=subprocess.Popen(PS[:-1]+['-Command',command],stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE,env=env)
+            self.assertEqual(proc.stdout.readline().strip(),b'ready')
+            time.sleep(0.8)
+        _,error=proc.communicate(timeout=30)
+        self.assertEqual(proc.returncode,0,error.decode(errors='replace'))
+        self.assertFalse(app.exists())
+
+    def test_running_program_leaves_the_entire_installation_registered(self):
+        script=self.version('0.3.0', Path(os.environ['SystemRoot'])/'System32'/'cmd.exe')
+        self.action(script,'Install')
+        self.addCleanup(self.action,script,'Uninstall')
+        stateFile=self.destination/'install-state.json'
+        before=stateFile.read_bytes()
+        state=json.loads(before.decode('utf-8-sig'))
+        version=self.destination/'versions'/state['active']
+        files={p.relative_to(version) for p in version.rglob('*') if p.is_file()}
+        with subprocess.Popen([str(version/'VoiceReview.exe'),'/D','/Q'],stdin=subprocess.PIPE,
+                              stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
+                              creationflags=subprocess.CREATE_NO_WINDOW) as running:
+            try:
+                self.action(script,'Uninstall',False)
+                self.assertIsNone(running.poll())
+                self.assertEqual(stateFile.read_bytes(),before)
+                self.assertEqual({p.relative_to(version) for p in version.rglob('*') if p.is_file()},files)
+                self.assertTrue(list(self.menu.glob('*.lnk')))
+                query=['reg.exe','query',r'HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall'+'\\'+self.reg]
+                self.assertEqual(subprocess.run(query,capture_output=True).returncode,0)
+            finally:
+                running.communicate(input=b'exit\r\n',timeout=10)
+        self.action(script,'Uninstall')
+        self.assertFalse(stateFile.exists())
 
     @unittest.skipUnless(os.environ.get('VOICE_REVIEW_TEST_PORTABLE') or os.environ.get('VOICE_REVIEW_TEST_ZIP'),
                          'Requires a complete packaged release')

@@ -1,0 +1,11 @@
+{
+  "name": "voice-review-selection",
+  "displayName": "语音批注 · 本地选区",
+  "description": "通过本机编辑窗口读取选区并定位可验证的批注。",
+  "version": "1.0.0",
+  "publisher": "voice-review-local",
+  "engines": {"vscode": "^1.90.0"},
+  "activationEvents": ["onStartupFinished"],
+  "extensionKind": ["ui"],
+  "main": "./extension.js"
+}

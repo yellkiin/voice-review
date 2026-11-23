@@ -1,0 +1,150 @@
+#include "app/jobs.hpp"
+#include "audio/stream.hpp"
+#include "store.hpp"
+#include <QApplication>
+#include <QDir>
+#include <QEventLoop>
+#include <QFile>
+#include <QProcess>
+#include <QTemporaryDir>
+#include <QTimer>
+#include <QWidget>
+#include <QXmlStreamReader>
+#include <QtEndian>
+#include <cstdio>
+#include <stdexcept>
+#include <vector>
+
+namespace {
+void check(bool ok, const QString& reason) {
+    if (!ok)
+        throw std::runtime_error(reason.toStdString());
+}
+QByteArray contents(const QString& path) {
+    QFile file(path);
+    check(file.open(QIODevice::ReadOnly), file.errorString());
+    return file.readAll();
+}
+QByteArray docxPart(const QString& document, const QString& member) {
+    QProcess tar;
+    tar.start("tar.exe", {"-xOf", document, member});
+    check(tar.waitForFinished(15000) && tar.exitStatus() == QProcess::NormalExit && tar.exitCode() == 0,
+          QString("Cannot read %1 from DOCX: %2")
+              .arg(member, QString::fromLocal8Bit(tar.readAllStandardError())));
+    return tar.readAllStandardOutput();
+}
+qint16 sample(int index, int seed) {
+    return static_cast<qint16>((index * 31 + seed) % 16001 - 8000);
+}
+void makeAudio(const Store& db, const QString& recording, int count, int seed) {
+    std::vector<qint16> pcm(count);
+    for (int i = 0; i < count; ++i)
+        pcm[i] = sample(i, seed);
+    voice::ChunkWriter writer(db.audioDir(recording).toStdWString());
+    writer.append(pcm);
+    check(writer.seal() == count, "Unexpected synthetic audio size");
+}
+void checkWave(const QString& path, int first, int end, int seed) {
+    const QByteArray wav = contents(path);
+    check(wav.size() == 44 + 2 * (end - first) && wav.startsWith("RIFF") && wav.mid(8, 4) == "WAVE" &&
+              qFromLittleEndian<quint16>(wav.constData() + 22) == 1 &&
+              qFromLittleEndian<quint32>(wav.constData() + 24) == 16000 &&
+              qFromLittleEndian<quint16>(wav.constData() + 34) == 16 && wav.mid(36, 4) == "data" &&
+              qFromLittleEndian<quint32>(wav.constData() + 40) == quint32(2 * (end - first)),
+          "Incorrect exported WAV header or length");
+    for (int i = first; i < end; ++i)
+        check(qFromLittleEndian<qint16>(wav.constData() + 44 + 2 * (i - first)) == sample(i, seed),
+              "Changed exported PCM");
+}
+} // namespace
+
+int main(int argc, char** argv) {
+    QApplication app(argc, argv);
+    try {
+        QTemporaryDir project;
+        check(project.isValid(), project.errorString());
+        Store db(project.path());
+        const QString sourceDirectory = project.filePath("synthetic-private-folder");
+        check(QDir().mkpath(sourceDirectory), "Cannot create source fixture directory");
+        const QString doc = QDir(sourceDirectory).filePath("审阅样例.md");
+        QFile source(doc);
+        const QByteArray draft = QStringLiteral("图例需要注明单位\n检查附录\n").toUtf8();
+        check(source.open(QIODevice::WriteOnly) && source.write(draft) == draft.size(), source.errorString());
+        source.close();
+        const QString quote = "图例需要注明单位";
+        const QString raw = "这里要补单位";
+        const QString revision = "请在纵轴标明时间单位";
+        const QString full = db.begin(doc, true);
+        makeAudio(db, full, 16000, 11);
+        const QString nested = db.addClip(full, doc, "1,1 – 1,9", quote, {}, 4000, "VS Code");
+        db.finish(nested, 9000);
+        db.addTranscript(nested, raw, "local");
+        db.correct(nested, revision);
+        db.markSourceDeleted(nested);
+        db.closeRecording(full, 16000);
+        const QString solo = db.begin(doc, false);
+        makeAudio(db, solo, 6800, 73);
+        const QString soloId = db.addClip(solo, doc, "2,1 – 2,5", "检查附录", {}, 800, "VS Code");
+        db.finish(soloId, 6400);
+        db.closeRecording(solo, 6800);
+
+        QWidget owner;
+        ServiceJobs jobs(&owner, project.path());
+        const QString target = project.filePath("report");
+        QEventLoop loop;
+        QTimer timeout;
+        timeout.setSingleShot(true);
+        QObject::connect(&timeout, &QTimer::timeout, &loop, [&] { jobs.cancel(); });
+        bool ok = false;
+        QString message;
+        jobs.exportNotes(db.items(doc), target, "both", false, [&](bool success, const QString& result) {
+            ok = success;
+            message = result;
+            loop.quit();
+        });
+        timeout.start(60000);
+        loop.exec();
+        check(ok, "Export failed: " + message);
+        const QString md = QString::fromUtf8(contents(target + "/review.md"));
+        const auto docx = target + "/review.docx";
+        QXmlStreamReader xml(docxPart(docx, "word/document.xml"));
+        QString word;
+        while (!xml.atEnd()) {
+            xml.readNext();
+            if (xml.isStartElement() && xml.name() == u"t")
+                word += xml.readElementText() + '\n';
+        }
+        check(!xml.hasError(), xml.errorString());
+        const auto normalizedMd = QString(md).remove('\\');
+        for (const QString& value :
+             QStringList{quote, raw, revision, "审阅样例", "VS Code", "原文已删除", "检查附录",
+                         "[4000, 9000)", "[800, 6400)", "[0, 16000)"})
+            check(normalizedMd.contains(value) && word.contains(value),
+                  "Text missing from Markdown or DOCX: " + value);
+        check(!md.contains("synthetic-private-folder") && !word.contains("synthetic-private-folder"),
+              "Reports contain the source document's private directory");
+        const QString fullLink = "audio/full-0001.wav", soloLink = "audio/clip-0003.wav";
+        check(md.count("](" + fullLink + ")") == 2 && md.count("](" + soloLink + ")") == 1,
+              "Markdown has missing or extra audio links");
+        QXmlStreamReader rels(docxPart(docx, "word/_rels/document.xml.rels"));
+        QStringList external;
+        while (!rels.atEnd()) {
+            rels.readNext();
+            if (rels.isStartElement() && rels.attributes().value("TargetMode") == u"External")
+                external.append(rels.attributes().value("Target").toString());
+        }
+        check(!rels.hasError() && external.count(fullLink) == 2 && external.count(soloLink) == 1 &&
+                  external.size() == 3,
+              "DOCX has missing or extra external audio links");
+        check(QDir(target + "/audio").entryList(QDir::Files).size() == 2,
+              "Local clip was duplicated or standalone audio is missing");
+        checkWave(target + "/" + fullLink, 0, 16000, 11);
+        checkWave(target + "/" + soloLink, 800, 6400, 73);
+        std::puts("PASS Store -> ServiceJobs -> Markdown + DOCX: 3 notes, 2 WAV files, 21600 PCM "
+                  "samples verified");
+        return 0;
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "FAIL %s\n", error.what());
+        return 1;
+    }
+}

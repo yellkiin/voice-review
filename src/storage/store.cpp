@@ -1,0 +1,274 @@
+#include "store.hpp"
+#include <QDir>
+#include <QSqlError>
+#include <QRegularExpression>
+#include <QUuid>
+#include <QHash>
+#include <windows.h>
+#include <stdexcept>
+namespace {
+QString id() {
+    return QUuid::createUuid().toString(QUuid::WithoutBraces);
+}
+void require(bool value, const QString& reason) {
+    if (!value)
+        throw std::runtime_error(reason.toStdString());
+}
+} // namespace
+Store::Store(const QString& dir)
+    : directory_(QDir(dir).absolutePath()), connection_(id()), epoch_(id()),
+      db_(QSqlDatabase::addDatabase("QSQLITE", connection_)) {
+    require(QDir().mkpath(directory_ + "/audio"), "无法创建批注项目目录");
+    db_.setDatabaseName(directory_ + "/review.sqlite3");
+    require(db_.open(), db_.lastError().text());
+    sql("PRAGMA foreign_keys=ON");
+    sql("PRAGMA journal_mode=WAL");
+    sql("CREATE TABLE IF NOT EXISTS recording(id TEXT PRIMARY KEY, document TEXT NOT NULL, global_mode "
+        "INTEGER NOT NULL, closed INTEGER NOT NULL DEFAULT 0, samples INTEGER NOT NULL DEFAULT 0)");
+    sql("CREATE TABLE IF NOT EXISTS note(id TEXT PRIMARY KEY, recording TEXT NOT NULL REFERENCES "
+        "recording(id), kind TEXT NOT NULL, location TEXT, quote TEXT, token TEXT, epoch TEXT, first "
+        "INTEGER NOT NULL, last INTEGER, requested_end INTEGER, correction TEXT, trashed INTEGER NOT "
+        "NULL DEFAULT 0, interrupted INTEGER NOT NULL DEFAULT 0)");
+    sql("CREATE TABLE IF NOT EXISTS transcript(id INTEGER PRIMARY KEY, note TEXT NOT NULL REFERENCES "
+        "note(id), provider TEXT NOT NULL, raw TEXT NOT NULL, created TEXT DEFAULT CURRENT_TIMESTAMP)");
+    sql("CREATE TABLE IF NOT EXISTS binding_history(id INTEGER PRIMARY KEY, note TEXT NOT NULL "
+        "REFERENCES note(id), location TEXT, quote TEXT, token TEXT, epoch TEXT)");
+    sql("CREATE INDEX IF NOT EXISTS note_recording ON note(recording)");
+    sql("CREATE INDEX IF NOT EXISTS transcript_note ON transcript(note,id)");
+    auto fields = sql("PRAGMA table_info(note)");
+    QStringList names;
+    while (fields.next())
+        names << fields.value(1).toString();
+    fields.finish();
+    if (!names.contains("host"))
+        sql("ALTER TABLE note ADD COLUMN host TEXT");
+    if (!names.contains("source_deleted"))
+        sql("ALTER TABLE note ADD COLUMN source_deleted INTEGER NOT NULL DEFAULT 0");
+    auto columns = sql("PRAGMA table_info(recording)");
+    bool hasFileId = false;
+    while (columns.next())
+        if (columns.value(1).toString() == "file_id")
+            hasFileId = true;
+    columns.finish();
+    // Existing path-only recordings remain a distinct, readable history group.
+    if (!hasFileId)
+        sql("ALTER TABLE recording ADD COLUMN file_id TEXT NOT NULL DEFAULT ''");
+    sql("CREATE INDEX IF NOT EXISTS recording_document_file ON recording(document,file_id)");
+}
+Store::~Store() {
+    db_.close();
+    db_ = QSqlDatabase();
+    QSqlDatabase::removeDatabase(connection_);
+}
+QSqlQuery Store::sql(const QString& statement, const QVariantList& params) const {
+    QSqlQuery q(db_);
+    require(q.prepare(statement), q.lastError().text());
+    for (const auto& p : params)
+        q.addBindValue(p);
+    require(q.exec(), q.lastError().text());
+    return q;
+}
+QString Store::fileIdentity(const QString& path) {
+    if (path.isEmpty())
+        return {};
+    const std::wstring native =
+        QDir::toNativeSeparators(QFileInfo(path).absoluteFilePath()).toStdWString();
+    HANDLE file = CreateFileW(native.c_str(), FILE_READ_ATTRIBUTES,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                              OPEN_EXISTING, 0, nullptr);
+    if (file == INVALID_HANDLE_VALUE)
+        return {};
+    FILE_ID_INFO identifier{};
+    const bool ok = GetFileType(file) == FILE_TYPE_DISK &&
+                    GetFileInformationByHandleEx(file, FileIdInfo, &identifier, sizeof(identifier));
+    CloseHandle(file);
+    if (!ok)
+        return {};
+    QByteArray bytes(reinterpret_cast<const char*>(identifier.FileId.Identifier),
+                     sizeof(identifier.FileId.Identifier));
+    if (bytes == QByteArray(bytes.size(), '\0'))
+        return {};
+    return QString::number(identifier.VolumeSerialNumber, 16) + '-' + QString::fromLatin1(bytes.toHex());
+}
+QString Store::begin(const QString& doc, bool global, const std::optional<QString>& expectedFileId) {
+    auto identity = fileIdentity(doc);
+    if (expectedFileId)
+        require(!identity.isEmpty() && identity == *expectedFileId,
+                "文件身份已改变或无法确认，请重新打开或绑定");
+    auto r = id();
+    sql("BEGIN IMMEDIATE");
+    try {
+        sql("INSERT INTO recording(id,document,global_mode,file_id) VALUES(?,?,?,?)",
+            {r, doc, global, identity.isEmpty() ? QStringLiteral("") : identity});
+        if (global)
+            sql("INSERT INTO note(id,recording,kind,first) VALUES(?,?,'full',0)", {r, r});
+        sql("COMMIT");
+    } catch (...) {
+        sql("ROLLBACK");
+        throw;
+    }
+    return r;
+}
+QString Store::addClip(const QString& r, const QString& doc, const QString& loc, const QString& quote,
+                       const QString& token, qint64 start, const QString& host) {
+    auto n = id();
+    const auto live = fileIdentity(doc);
+    auto q = sql("INSERT INTO note(id,recording,kind,location,quote,token,epoch,first,host) SELECT "
+                 "?,id,'clip',?,?,?,?,?,? FROM recording WHERE id=? AND document=? AND file_id=? AND "
+                 "closed=0 AND ?>=0",
+                 {n, loc, quote, token, epoch_, start, host, r, doc,
+                  live.isEmpty() ? QStringLiteral("") : live, start});
+    require(q.numRowsAffected() == 1, "录音和文档不匹配");
+    return n;
+}
+void Store::requestEnd(const QString& n, qint64 e) {
+    sql("UPDATE note SET requested_end=COALESCE(requested_end,?) WHERE id=? AND last IS NULL", {e, n});
+}
+void Store::finish(const QString& n, qint64 e) {
+    sql("UPDATE note SET last=MIN(COALESCE(requested_end,?),?) WHERE id=? AND last IS NULL", {e, e, n});
+    sql("DELETE FROM note WHERE id=? AND last<=first", {n});
+}
+void Store::closeRecording(const QString& r, qint64 e) {
+    sql("BEGIN IMMEDIATE");
+    try {
+        finish(r, e);
+        sql("UPDATE recording SET closed=1,samples=? WHERE id=?", {e, r});
+        sql("COMMIT");
+    } catch (...) {
+        sql("ROLLBACK");
+        throw;
+    }
+}
+void Store::recover(const QString& r, qint64 e) {
+    sql("BEGIN IMMEDIATE");
+    try {
+        sql("UPDATE note SET interrupted=1,last=MIN(COALESCE(requested_end,last,?),?) WHERE recording=? "
+            "AND (last IS NULL OR last>?)",
+            {e, e, r, e});
+        sql("DELETE FROM note WHERE recording=? AND last<=first", {r});
+        sql("UPDATE recording SET closed=1,samples=? WHERE id=?", {e, r});
+        sql("COMMIT");
+    } catch (...) {
+        sql("ROLLBACK");
+        throw;
+    }
+}
+QStringList Store::interruptedRecordings() const {
+    QStringList out;
+    auto q = sql("SELECT id FROM recording WHERE closed=0");
+    while (q.next())
+        out << q.value(0).toString();
+    return out;
+}
+QStringList Store::emptyRecordings() const {
+    QStringList out;
+    auto q = sql(
+        "SELECT id FROM recording WHERE NOT EXISTS(SELECT 1 FROM note WHERE recording=recording.id)");
+    while (q.next())
+        out << q.value(0).toString();
+    return out;
+}
+void Store::discardEmptyRecording(const QString& r) {
+    auto check =
+        sql("SELECT 1 FROM recording WHERE id=? AND NOT EXISTS(SELECT 1 FROM note WHERE recording=?)",
+            {r, r});
+    if (!check.next())
+        return;
+    check.finish();
+    require(QUuid::fromString(r).toString(QUuid::WithoutBraces) == r, "无效的录音标识");
+    const QDir dir(audioDir(r));
+    if (QFileInfo(dir.absolutePath()).isSymLink())
+        return;
+    static const QRegularExpression managed(
+        "^(recording\\.id|[0-9a-f]{16}\\.flac|\\.[0-9a-f]{32}\\.part)$");
+    for (const auto& file : dir.entryInfoList(QDir::Files | QDir::Hidden)) {
+        if (managed.match(file.fileName()).hasMatch())
+            require(QFile::remove(file.absoluteFilePath()), "临时声音文件正被占用");
+    }
+    if (dir.exists() && dir.isEmpty())
+        QDir().rmdir(dir.absolutePath());
+    sql("DELETE FROM recording WHERE id=? AND NOT EXISTS(SELECT 1 FROM note WHERE recording=?)", {r, r});
+}
+QStringList Store::documents() const {
+    QStringList out;
+    auto q = sql("SELECT document FROM recording WHERE EXISTS(SELECT 1 FROM note WHERE "
+                 "recording=recording.id) GROUP BY document ORDER BY MAX(rowid) DESC");
+    while (q.next())
+        out << q.value(0).toString();
+    return out;
+}
+QList<DocumentGroup> Store::documentGroups() const {
+    QList<DocumentGroup> groups;
+    QHash<QString, QString> live;
+    auto q = sql("SELECT document,file_id,MIN(rowid) FROM recording WHERE EXISTS(SELECT 1 FROM note "
+                 "WHERE recording=recording.id) GROUP BY document,file_id ORDER BY MAX(rowid) DESC");
+    while (q.next()) {
+        const auto path = q.value(0).toString(), saved = q.value(1).toString();
+        if (!live.contains(path)) {
+            auto identity = fileIdentity(path);
+            live.insert(path, identity);
+            if (!identity.isEmpty())
+                groups.push_back({path, identity, 0, true});
+        }
+        if (saved.isEmpty() || saved != live.value(path))
+            groups.push_back({path, saved, q.value(2).toLongLong(), false});
+    }
+    return groups;
+}
+QString Store::audioDir(const QString& r) const {
+    return directory_ + "/audio/" + r;
+}
+QList<Note> Store::items(const QString& doc, bool trashed) const {
+    return groupItems(doc, fileIdentity(doc), trashed);
+}
+QList<Note> Store::groupItems(const QString& doc, const QString& fileId, bool trashed) const {
+    auto q = sql(
+        "SELECT n.id,n.recording,r.document,n.kind,n.location,n.quote,CASE WHEN n.epoch=? AND "
+        "r.file_id<>'' THEN n.token END,(SELECT raw FROM transcript WHERE note=n.id ORDER BY id DESC "
+        "LIMIT 1),n.correction,n.first,COALESCE(n.last,-1),n.interrupted,n.host,n.source_deleted FROM "
+        "note n JOIN recording r ON r.id=n.recording WHERE r.document=? AND r.file_id=? AND n.trashed=? "
+        "ORDER BY r.rowid,n.rowid",
+        {epoch_, doc, fileId.isEmpty() ? QStringLiteral("") : fileId, trashed});
+    QList<Note> out;
+    while (q.next())
+        out.push_back(
+            {q.value(0).toString(), q.value(1).toString(), q.value(2).toString(), q.value(3).toString(),
+             q.value(4).toString(), q.value(5).toString(), q.value(6).toString(), q.value(7).toString(),
+             q.value(8).isNull() ? QString() : q.value(8).toString(), q.value(9).toLongLong(),
+             q.value(10).toLongLong(), q.value(11).toBool(), q.value(12).toString(),
+             q.value(13).toBool() ? QStringLiteral("原文已删除") : QStringLiteral("创建时的位置")});
+    return out;
+}
+void Store::trash(const QString& n, bool remove) {
+    sql("UPDATE note SET trashed=? WHERE id=?", {remove, n});
+}
+void Store::correct(const QString& n, const QString& value) {
+    sql("UPDATE note SET correction=? WHERE id=?", {value.isNull() ? QStringLiteral("") : value, n});
+}
+void Store::addTranscript(const QString& n, const QString& value, const QString& provider) {
+    sql("INSERT INTO transcript(note,provider,raw) VALUES(?,?,?)", {n, provider, value});
+}
+void Store::rebind(const QString& n, const QString& loc, const QString& quote, const QString& token) {
+    sql("BEGIN IMMEDIATE");
+    try {
+        sql("INSERT INTO binding_history(note,location,quote,token,epoch) SELECT "
+            "id,location,quote,token,epoch FROM note WHERE id=?",
+            {n});
+        sql("UPDATE note SET location=?,quote=?,token=?,epoch=?,source_deleted=0 WHERE id=?",
+            {loc, quote, token, epoch_, n});
+        sql("COMMIT");
+    } catch (...) {
+        sql("ROLLBACK");
+        throw;
+    }
+}
+void Store::markSourceDeleted(const QString& n) {
+    sql("UPDATE note SET source_deleted=1 WHERE id=?", {n});
+}
+QStringList Store::transcriptHistory(const QString& n) const {
+    QStringList out;
+    auto q = sql("SELECT created,provider,raw FROM transcript WHERE note=? ORDER BY id DESC", {n});
+    while (q.next())
+        out << q.value(0).toString() + " UTC · " + q.value(1).toString() + "\n" + q.value(2).toString();
+    return out;
+}

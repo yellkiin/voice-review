@@ -1,0 +1,25 @@
+{
+  "version": 3,
+  "configurePresets": [
+    {
+      "name": "windows-release",
+      "displayName": "Qt 6.8.1 / MinGW 13.1 / Ninja",
+      "description": "Use scripts/build.ps1 for source or SDK paths containing non-ASCII characters. It maps these paths for the MinGW linker.",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/qt-release",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_CXX_COMPILER": "${sourceDir}/.deps/Tools/mingw1310_64/bin/g++.exe",
+        "CMAKE_CXX_FLAGS": "-no-canonical-prefixes",
+        "CMAKE_MAKE_PROGRAM": "${sourceDir}/.deps/ninja.exe",
+        "CMAKE_PREFIX_PATH": "${sourceDir}/.deps"
+      },
+      "environment": {
+        "PATH": "${sourceDir}/.deps/Tools/mingw1310_64/bin;${sourceDir}/.deps/bin;$penv{PATH}",
+        "QT_PLUGIN_PATH": "${sourceDir}/.deps/plugins"
+      }
+    }
+  ],
+  "buildPresets": [{"name":"windows-release","configurePreset":"windows-release","jobs":4}],
+  "testPresets": [{"name":"windows-release","configurePreset":"windows-release","output":{"outputOnFailure":true}}]
+}

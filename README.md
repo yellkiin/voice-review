@@ -1,0 +1,48 @@
+# 语音批注 · Voice Review
+
+在 Windows 原生编辑器旁边录制修改意见。选中一句话、一个单元格区域或几行代码，就能把原文和这段声音保存在同一张批注卡片里。整场审阅只录一次，中间可以给任意多处选区打起止标记。
+
+![语音批注侧栏，展示选区、原始转写与人工修订](docs/images/sidebar.png)
+
+## 开始使用
+
+1. 从 [GitHub Releases](https://github.com/yellkiin/voice-review/releases) 下载 Windows x64 ZIP，完整解压。双击 `VoiceReview.exe` 使用便携版，或运行 `install.cmd` 添加到当前用户的开始菜单。
+2. 点击「打开」选择文件，或从「更多 → 绑定已打开的窗口」选择正在编辑的文档。
+3. 点「开始全局录音」。在原软件里选中内容，核对侧栏摘录，点击「开始选区批注」。再次点击即可结束这条意见。也可只录一条独立批注。默认快捷键为 **Ctrl+Alt+J**。
+4. 选一条批注，点「回听」或「转文字」。原始识别结果和人工修订分别保存。点「导出报告」生成 Markdown、Word 和可以携带的原声文件。
+
+Office 普通编辑视图可直接使用。VS Code 扩展由「更多 → 安装 VS Code 适配」启用，MATLAB 的连接命令在「更多 → 连接 MATLAB 编辑器」中。详细操作见[快速上手](docs/user/快速上手.md)。
+
+## 已验证的宿主
+
+| 本机软件 | 实际验证的对象 |
+|---|---|
+| Word | 正文字符区间，多个位置出现相同句子、同名文档分属不同窗口 |
+| Excel | 单格、连续矩形、不同单元格中的相同值 |
+| PowerPoint | 幻灯片、形状、形状内文字 |
+| MATLAB R2025a | 普通 `.m` 编辑器，多处重复文本 |
+| VS Code | 本地 Python、Markdown、C/C++ 源文件和头文件；前方插入、原位替换、删除及重开 |
+| Visual Studio 2010 Professional | C++ 文本编辑器，按具体窗口取得文件与所选行列 |
+
+每条卡片保存创建时的原文与位置。严格复核只在当前宿主能证明身份时确认选区；在 VS Code 中也可主动查看候选位置、核对后重新绑定。各宿主和视图的边界见[真机测试记录](docs/host-acceptance.md)。
+
+## 两种转写方式
+
+- **本地免费。** 从「更多」一键安装多语种 Whisper `base` 或 `small`。首次安装需要下载，之后可断网使用，没有调用次数和分钟额度。录音时无需加载模型。[whisper.cpp](https://github.com/ggml-org/whisper.cpp)
+- **DeepSeek。** 用「设置 DeepSeek 密钥」保存个人 API Key。只在选择该引擎并发起转写时提交相应的音频。长录音会自动分段，当前费率见[官方语音识别文档](https://api-docs.deepseek.com/zh-cn/guides/asr/)。
+
+批注和声音保存在当前 Windows 用户的本机目录，可用 `VoiceReview.exe --project "项目目录"` 指定独立批注库。文档由原软件正常编辑保存。报告支持同时导出两种格式、复用整场音频或为局部单独生成 WAV。
+
+## 编译与验证
+
+在 Windows x64 的 PowerShell 中从仓库根目录运行。首次脚本会下载 Qt 和匹配的 C++ 工具链，供开发使用；便携版运行只需要解压好的文件。
+
+```powershell
+./scripts/build.ps1
+./scripts/test-audio.ps1 -Hour
+./scripts/test-hosts.ps1
+python -m unittest discover -s tests/services -p "test_*.py"
+./scripts/package.ps1 -Name VoiceReview-local
+```
+
+真实桌面、录音设备和外部接口各有独立测试入口。仓库提供[宿主验收](docs/host-acceptance.md)、[性能实测](docs/performance.md)、[设计方案](docs/superpowers/specs/2026-11-23-语音批注设计方案.md)和[实施计划](docs/superpowers/plans/2026-11-23-语音批注实施计划.md)。

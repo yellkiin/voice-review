@@ -1,0 +1,123 @@
+{
+  "display": {
+    "refresh_hz": 165,
+    "dpi": 120,
+    "width": 1920,
+    "height": 1080,
+    "monitor_count": 1,
+    "gap_px": 8,
+    "span_px": 320
+  },
+  "frame_samples": 1210,
+  "invalid_sweeps": 0,
+  "scenarios": {
+    "horizontal_steady": {
+      "visible": {
+        "n": 316,
+        "p50": 0.0,
+        "p95": 6.037,
+        "p99": 6.279,
+        "max": 6.431
+      },
+      "final_errors": [
+        0,
+        0
+      ],
+      "pixel_missing": 0,
+      "unseen_targets": 4,
+      "unmatched": 0,
+      "accumulated_extra": 8,
+      "interval_ms": {
+        "n": 426,
+        "p50": 6.067,
+        "p95": 6.54,
+        "p99": 12.097,
+        "max": 66.163
+      },
+      "intervals_over_1_5_period": 11
+    },
+    "horizontal_fast": {
+      "visible": {
+        "n": 124,
+        "p50": 0.0,
+        "p95": 5.981,
+        "p99": 6.356,
+        "max": 6.429
+      },
+      "final_errors": [
+        0,
+        0
+      ],
+      "pixel_missing": 0,
+      "unseen_targets": 4,
+      "unmatched": 0,
+      "accumulated_extra": 4,
+      "interval_ms": {
+        "n": 173,
+        "p50": 6.09,
+        "p95": 6.641,
+        "p99": 18.325,
+        "max": 23.699
+      },
+      "intervals_over_1_5_period": 6
+    },
+    "vertical_steady": {
+      "visible": {
+        "n": 316,
+        "p50": 0.0,
+        "p95": 6.093,
+        "p99": 6.337,
+        "max": 6.718
+      },
+      "final_errors": [
+        0,
+        0
+      ],
+      "pixel_missing": 0,
+      "unseen_targets": 4,
+      "unmatched": 0,
+      "accumulated_extra": 4,
+      "interval_ms": {
+        "n": 428,
+        "p50": 6.066,
+        "p95": 6.509,
+        "p99": 12.137,
+        "max": 66.761
+      },
+      "intervals_over_1_5_period": 8
+    },
+    "vertical_fast": {
+      "visible": {
+        "n": 128,
+        "p50": 0.0,
+        "p95": 6.26,
+        "p99": 6.412,
+        "max": 6.887
+      },
+      "final_errors": [
+        0,
+        0
+      ],
+      "pixel_missing": 0,
+      "unseen_targets": 0,
+      "unmatched": 0,
+      "accumulated_extra": 1,
+      "interval_ms": {
+        "n": 175,
+        "p50": 6.043,
+        "p95": 6.456,
+        "p99": 12.448,
+        "max": 66.495
+      },
+      "intervals_over_1_5_period": 3
+    }
+  },
+  "request_to_panel_window_ms": {
+    "n": 896,
+    "p50": 0.946,
+    "p95": 1.419,
+    "p99": 1.857,
+    "max": 2.378
+  },
+  "unmatched_requests": 0
+}

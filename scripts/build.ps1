@@ -35,6 +35,7 @@ function Map-WorkingPath([string]$Path, [string]$Alias) {
 }
 $oldPath = $env:Path
 $oldPlugins = $env:QT_PLUGIN_PATH
+if (!$StoreOnly) { & "$PSScriptRoot/bootstrap-pdfium.ps1" -Destination (Join-Path $QtRoot 'pdfium') }
 try {
     [void][IO.Directory]::CreateDirectory($BuildDir)
     $source = Mount-BuildRoot $root
@@ -58,7 +59,7 @@ try {
     $cache=[IO.Path]::Combine($build,'CMakeCache.txt')
     $argsList = @('-S',$source,'-B',$build,'-G','Ninja',
         "-DCMAKE_MAKE_PROGRAM:FILEPATH=$ninja","-DCMAKE_CXX_COMPILER:FILEPATH=$compiler",
-        "-DCMAKE_PREFIX_PATH=$sdk","-DCMAKE_RUNTIME_OUTPUT_DIRECTORY=$output",'-DCMAKE_CXX_FLAGS=-no-canonical-prefixes',
+        "-DCMAKE_PREFIX_PATH=$sdk","-DPDFIUM_ROOT=$sdk/pdfium","-DCMAKE_RUNTIME_OUTPUT_DIRECTORY=$output",'-DCMAKE_CXX_FLAGS=-no-canonical-prefixes',
         '-DCMAKE_BUILD_TYPE=Release',('-DVOICE_REVIEW_STORE_ONLY=' + $(if ($StoreOnly) {'ON'} else {'OFF'})))
     if ([IO.File]::Exists($cache)) {
         $cacheText=[IO.File]::ReadAllText($cache)

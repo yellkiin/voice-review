@@ -11,7 +11,7 @@ $dir=Join-Path ([IO.Path]::GetTempPath()) ('voice-host-test-'+[guid]::NewGuid().
 $null=New-Item -ItemType Directory -Path $dir
 $probe=Join-Path $dir 'probe.exe'
 if (!(Test-Path -LiteralPath "$root/src/host/hosts.cpp")) {throw 'No native window adapter to capture selection from supplied HWND'}
-& $Cxx '-std=c++20' '-municode' '-static' '-O2' "$root/tests/hosts/probe.cpp" "$root/src/host/hosts.cpp" '-loleacc' '-loleaut32' '-lole32' '-luuid' '-luiautomationcore' '-ladvapi32' '-o' $probe
+& $Cxx '-std=c++20' '-municode' '-static' '-O2' "$root/tests/hosts/probe.cpp" "$root/src/host/hosts.cpp" "$root/src/host/highlights.cpp" '-loleacc' '-loleaut32' '-lole32' '-luuid' '-luiautomationcore' '-ladvapi32' '-lgdi32' '-o' $probe
 if ($LASTEXITCODE) {throw 'Host probe build failed'}
 & node --test "$root/tests/hosts/anchors.test.js"
 if ($LASTEXITCODE) {throw 'Anchor regression failed'}

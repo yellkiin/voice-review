@@ -14,6 +14,11 @@ function Check($window,$file,$where,$excerpt) {
     if ($result[0] -ne 'unverified') {throw "Unverified target incorrectly navigated"}
     Write-Output "PASS $HostName $where [$excerpt]"
 }
+function Check-Document($window,$expected) {
+    $actual=& $Probe $window document
+    if ($LASTEXITCODE -ne 0 -or $actual -ne $expected) {throw "Expected active document $expected, received $actual"}
+    "PASS $HostName document identity independent of selection"
+}
 $app=$null
 $doc=$null
 try {
@@ -32,6 +37,7 @@ try {
             $doc.Range(7,12).Select()
             Check $app.ActiveWindow.Hwnd $file '7' 'alpha'
             $doc.Range(7,7).Select()
+            Check-Document $app.ActiveWindow.Hwnd $file
             $null=& $Probe $app.ActiveWindow.Hwnd 2>$null
             if ($LASTEXITCODE -eq 0) {throw 'Empty selection accepted'}
             'PASS Word empty selection refused'
@@ -45,6 +51,7 @@ try {
                 $otherFile=Join-Path $secondFolder 'fixture.docx'
                 $other.SaveAs2($otherFile)
                 $other.Range(0,6).Select()
+                Check-Document $originalWindow $file
                 Check $app.ActiveWindow.Hwnd $otherFile '0' 'zzzzzz'
                 # An inactive host may refuse, but must never borrow the front document.
                 $ErrorActionPreference='Continue'
@@ -70,6 +77,7 @@ try {
                 Check $app.ActiveWindow.Hwnd $file $expected 'same'
             }
             $app.Union($sheet.Range('A1'),$sheet.Range('C4')).Select()
+            Check-Document $app.ActiveWindow.Hwnd $file
             $ErrorActionPreference='Continue'
             $null=& $Probe $app.ActiveWindow.Hwnd 2>$null
             $ErrorActionPreference='Stop'
@@ -87,6 +95,7 @@ try {
             $doc.SaveAs($file)
             $slide.Select()
             $window=(Get-Process POWERPNT).MainWindowHandle.ToInt64()
+            Check-Document $window $file
             $shape.TextFrame.TextRange.Characters(14,6).Select()
             Check $window $file '14' 'repeat'
             $shape.TextFrame.TextRange.Characters(1,6).Select()
@@ -105,11 +114,33 @@ try {
             [IO.File]::WriteAllText($file,'repeat alpha repeat')
             $null=$app.ItemOperations.OpenFile($file)
             $sel=$app.ActiveDocument.Selection
+            $sel.MoveToLineAndOffset(1,1,$false)
+            Check-Document (Get-Process devenv).MainWindowHandle.ToInt64() $file
             foreach ($col in 14,1,8) {
                 $sel.MoveToLineAndOffset(1,$col,$false)
                 $sel.MoveToLineAndOffset(1,($col+5),$true)
                 Check (Get-Process devenv).MainWindowHandle.ToInt64() $file "1,$col" @{'14'='repea';'1'='repea';'8'='alpha'}[[string]$col]
             }
+            $window=(Get-Process devenv).MainWindowHandle.ToInt64()
+            $sel.MoveToLineAndOffset(1,14,$false)
+            $sel.MoveToLineAndOffset(1,20,$true)
+            $anchor=@(& $Probe $window)
+            if($anchor[3] -notlike 'src2.v.*'){throw 'Missing saved native Visual Studio anchor'}
+            $original=(Get-FileHash -LiteralPath $file).Hash
+            $app.ActiveDocument.Close(2)
+            $null=$app.ItemOperations.OpenFile($file)
+            $sel=$app.ActiveDocument.Selection
+            $sel.MoveToLineAndOffset(1,1,$false)
+            $sel.MoveToLineAndOffset(1,7,$true)
+            if((& $Probe --locate-source $window $file $anchor[3] $anchor[4]) -ne 'selected' -or $sel.TopPoint.LineCharOffset -ne 14){throw 'Second duplicate not selected'}
+            if((Get-FileHash -LiteralPath $file).Hash -ne $original -or !$app.ActiveDocument.Saved){throw 'Location changed the saved file'}
+            $sel.MoveToLineAndOffset(1,1,$false)
+            $sel.Insert('changed ')
+            $sel.MoveToLineAndOffset(1,1,$false)
+            if((& $Probe --locate-source $window $file $anchor[3] $anchor[4]) -ne 'unverified' -or $sel.TopPoint.LineCharOffset -ne 1){throw 'Dirty source moved the caret'}
+            $app.ActiveDocument.Save()
+            if((& $Probe --locate-source $window $file $anchor[3] $anchor[4]) -ne 'unverified'){throw 'Changed saved file accepted stale coordinates'}
+            'PASS Visual Studio native duplicate navigation after reopen, source hash, dirty and changed-file refusal'
         }
     }
 } finally {

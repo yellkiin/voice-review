@@ -7,8 +7,12 @@ try
     fid=fopen(file,'w');fprintf(fid,'%% same\n%% same\n%% last\n');fclose(fid);
     doc=matlab.desktop.editor.openDocument(file);
     voice_review_bridge();
-    for row=[2 1 3]
-        doc.Selection=[row 3 row 7];
+    for row=[0 2 1 3 4]
+        if row==1, doc.close(); doc=matlab.desktop.editor.openDocument(file); end
+        if row==0, doc.Selection=[1 1 1 1];
+        elseif row==4
+            doc.Text=[doc.Text newline '% changed']; doc.save(); doc.Selection=[1 1 1 1];
+        else, doc.Selection=[row 3 row 7]; end
         drawnow;pause(1);
         marker=fullfile(folder,sprintf('ready%d',row));
         fid=fopen(marker,'w');fprintf(fid,'%d',feature('getpid'));fclose(fid);

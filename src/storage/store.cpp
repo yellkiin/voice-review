@@ -121,6 +121,15 @@ QString Store::addClip(const QString& r, const QString& doc, const QString& loc,
     require(q.numRowsAffected() == 1, "录音和文档不匹配");
     return n;
 }
+QString Store::addGlobal(const QString& recording, qint64 start) {
+    const auto n = id();
+    auto q = sql("INSERT INTO note(id,recording,kind,first) SELECT ?,id,'full',? FROM recording "
+                 "WHERE id=? AND closed=0 AND ?>=0 AND NOT EXISTS (SELECT 1 FROM note WHERE recording=? "
+                 "AND kind='full' AND last IS NULL)",
+                 {n, start, recording, start, recording});
+    require(q.numRowsAffected() == 1, "无法在这条录音上开始全局批注");
+    return n;
+}
 void Store::requestEnd(const QString& n, qint64 e) {
     sql("UPDATE note SET requested_end=COALESCE(requested_end,?) WHERE id=? AND last IS NULL", {e, n});
 }
@@ -223,8 +232,15 @@ QList<Note> Store::items(const QString& doc, bool trashed) const {
 }
 QList<Note> Store::groupItems(const QString& doc, const QString& fileId, bool trashed) const {
     auto q = sql(
-        "SELECT n.id,n.recording,r.document,n.kind,n.location,n.quote,CASE WHEN n.epoch=? AND "
-        "r.file_id<>'' THEN n.token END,(SELECT raw FROM transcript WHERE note=n.id ORDER BY id DESC "
+        "SELECT n.id,n.recording,r.document,n.kind,n.location,n.quote,CASE WHEN r.file_id<>'' AND "
+        "(n.epoch=? OR (n.host='PDF' AND (n.token GLOB 'pdf1/*/*/*/*' OR n.token GLOB 'pdf1r/*/*/*')) "
+        "OR "
+        "(n.host IN ('Microsoft Word','Microsoft Excel','Microsoft PowerPoint') AND n.token GLOB "
+        "'of2.*') OR "
+        "(n.host='MATLAB' AND n.token GLOB 'src2.m.*') OR "
+        "(n.host='Microsoft Visual Studio' AND n.token GLOB 'src2.v.*') OR "
+        "(n.host='VS Code' AND n.token GLOB 'vsc.*:*')) THEN n.token END,"
+        "(SELECT raw FROM transcript WHERE note=n.id ORDER BY id DESC "
         "LIMIT 1),n.correction,n.first,COALESCE(n.last,-1),n.interrupted,n.host,n.source_deleted FROM "
         "note n JOIN recording r ON r.id=n.recording WHERE r.document=? AND r.file_id=? AND n.trashed=? "
         "ORDER BY r.rowid,n.rowid",
@@ -248,14 +264,15 @@ void Store::correct(const QString& n, const QString& value) {
 void Store::addTranscript(const QString& n, const QString& value, const QString& provider) {
     sql("INSERT INTO transcript(note,provider,raw) VALUES(?,?,?)", {n, provider, value});
 }
-void Store::rebind(const QString& n, const QString& loc, const QString& quote, const QString& token) {
+void Store::rebind(const QString& n, const QString& loc, const QString& quote, const QString& token,
+                   const QString& host) {
     sql("BEGIN IMMEDIATE");
     try {
         sql("INSERT INTO binding_history(note,location,quote,token,epoch) SELECT "
             "id,location,quote,token,epoch FROM note WHERE id=?",
             {n});
-        sql("UPDATE note SET location=?,quote=?,token=?,epoch=?,source_deleted=0 WHERE id=?",
-            {loc, quote, token, epoch_, n});
+        sql("UPDATE note SET location=?,quote=?,token=?,host=?,epoch=?,source_deleted=0 WHERE id=?",
+            {loc, quote, token, host, epoch_, n});
         sql("COMMIT");
     } catch (...) {
         sql("ROLLBACK");

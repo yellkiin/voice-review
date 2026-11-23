@@ -69,7 +69,8 @@ int main(int argc, char** argv) {
         const QString doc = QDir(sourceDirectory).filePath("审阅样例.md");
         QFile source(doc);
         const QByteArray draft = QStringLiteral("图例需要注明单位\n检查附录\n").toUtf8();
-        check(source.open(QIODevice::WriteOnly) && source.write(draft) == draft.size(), source.errorString());
+        check(source.open(QIODevice::WriteOnly) && source.write(draft) == draft.size(),
+              source.errorString());
         source.close();
         const QString quote = "图例需要注明单位";
         const QString raw = "这里要补单位";
@@ -142,6 +143,33 @@ int main(int argc, char** argv) {
         checkWave(target + "/" + soloLink, 800, 6400, 73);
         std::puts("PASS Store -> ServiceJobs -> Markdown + DOCX: 3 notes, 2 WAV files, 21600 PCM "
                   "samples verified");
+        const QString overlap = db.begin(doc, false);
+        makeAudio(db, overlap, 7200, 81);
+        const QString outer = db.addClip(overlap, doc, "1,1 – 1,3", "先开始的选区", {}, 0, "VS Code");
+        const QString middle = db.addGlobal(overlap, 2100);
+        db.finish(middle, 5400);
+        db.finish(outer, 6800);
+        db.closeRecording(overlap, 7200);
+        QList<Note> overlapping;
+        for (const auto& n : db.items(doc))
+            if (n.recording == overlap)
+                overlapping.append(n);
+        check(overlapping.size() == 2, "Independent ranges did not survive on the same recording");
+        const auto crossingTarget = project.filePath("overlap");
+        ok = false;
+        jobs.exportNotes(overlapping, crossingTarget, "both", false,
+                         [&](bool success, const QString& result) {
+                             ok = success;
+                             message = result;
+                             loop.quit();
+                         });
+        timeout.start(60000);
+        loop.exec();
+        check(ok, "Overlapping export failed: " + message);
+        checkWave(crossingTarget + "/audio/full-0001.wav", 2100, 5400, 81);
+        checkWave(crossingTarget + "/audio/clip-0002.wav", 0, 6800, 81);
+        std::puts(
+            "PASS overlapping global and clip ranges: both complete WAV files match source samples");
         return 0;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "FAIL %s\n", error.what());

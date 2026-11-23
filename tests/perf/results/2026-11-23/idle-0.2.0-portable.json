@@ -1,0 +1,140 @@
+{
+  "product": "VoiceReview",
+  "version": "0.2.0",
+  "build": "portable-x64-release",
+  "duration_s": 120.03199999999924,
+  "logical_cpus": 20,
+  "cpu_seconds": 0.53125,
+  "machine_cpu_percent": 0.02212951546254346,
+  "private_mib_max": 6.97265625,
+  "private_mib_median": 6.90234375,
+  "pdf_runtime_loaded": false,
+  "peak_process_count": 1,
+  "samples": [
+    {
+      "seconds": 0.0,
+      "private_bytes": 7208960,
+      "processes": 1
+    },
+    {
+      "seconds": 5.016,
+      "private_bytes": 7208960,
+      "processes": 1
+    },
+    {
+      "seconds": 10.032,
+      "private_bytes": 7303168,
+      "processes": 1
+    },
+    {
+      "seconds": 15.063,
+      "private_bytes": 7311360,
+      "processes": 1
+    },
+    {
+      "seconds": 20.078,
+      "private_bytes": 7311360,
+      "processes": 1
+    },
+    {
+      "seconds": 25.094,
+      "private_bytes": 7311360,
+      "processes": 1
+    },
+    {
+      "seconds": 30.11,
+      "private_bytes": 7311360,
+      "processes": 1
+    },
+    {
+      "seconds": 35.125,
+      "private_bytes": 7311360,
+      "processes": 1
+    },
+    {
+      "seconds": 40.141,
+      "private_bytes": 7311360,
+      "processes": 1
+    },
+    {
+      "seconds": 45.157,
+      "private_bytes": 7311360,
+      "processes": 1
+    },
+    {
+      "seconds": 50.172,
+      "private_bytes": 7311360,
+      "processes": 1
+    },
+    {
+      "seconds": 55.188,
+      "private_bytes": 7249920,
+      "processes": 1
+    },
+    {
+      "seconds": 60.219,
+      "private_bytes": 7249920,
+      "processes": 1
+    },
+    {
+      "seconds": 65.235,
+      "private_bytes": 7237632,
+      "processes": 1
+    },
+    {
+      "seconds": 70.25,
+      "private_bytes": 7237632,
+      "processes": 1
+    },
+    {
+      "seconds": 75.266,
+      "private_bytes": 7237632,
+      "processes": 1
+    },
+    {
+      "seconds": 80.282,
+      "private_bytes": 7237632,
+      "processes": 1
+    },
+    {
+      "seconds": 85.297,
+      "private_bytes": 7237632,
+      "processes": 1
+    },
+    {
+      "seconds": 90.313,
+      "private_bytes": 7237632,
+      "processes": 1
+    },
+    {
+      "seconds": 95.328,
+      "private_bytes": 7237632,
+      "processes": 1
+    },
+    {
+      "seconds": 100.344,
+      "private_bytes": 7237632,
+      "processes": 1
+    },
+    {
+      "seconds": 105.36,
+      "private_bytes": 7237632,
+      "processes": 1
+    },
+    {
+      "seconds": 110.375,
+      "private_bytes": 7237632,
+      "processes": 1
+    },
+    {
+      "seconds": 115.391,
+      "private_bytes": 7237632,
+      "processes": 1
+    },
+    {
+      "seconds": 120.032,
+      "private_bytes": 7221248,
+      "processes": 1
+    }
+  ]
+}

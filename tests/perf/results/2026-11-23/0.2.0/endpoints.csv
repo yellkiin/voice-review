@@ -1,0 +1,4 @@
+layout,measured_px,expected_px,error_px
+right,8,8,0
+left,8,8,0
+compact,-8,-8,0

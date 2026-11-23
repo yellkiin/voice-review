@@ -319,6 +319,7 @@ void endpoints(const fs::path& out, int dpi) {
         } else {
             auto below = stableRow(left, baseY + MulDiv(120, dpi, 96) + 10, 190);
             measured = stableEdge(top, left, true, true) - stableEdge(below, left, false, true);
+              expected = -gap;
         }
         rows << (mode == 0   ? "right"
                  : mode == 1 ? "left"

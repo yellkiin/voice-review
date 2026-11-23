@@ -29,5 +29,7 @@ class Follower {
     std::function<void()> selection_;
     std::function<void(bool)> compact_;
     std::vector<HWINEVENTHOOK> hooks_;
-    bool suspended_ = false, overlayExpanded_ = false;
+    enum class Layout { Automatic, Toolbar, Sidebar };
+    Layout layout_ = Layout::Automatic;
+    bool suspended_ = false;
 };

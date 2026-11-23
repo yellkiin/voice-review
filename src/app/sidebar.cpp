@@ -1,4 +1,6 @@
 #include "sidebar.hpp"
+#include "pdf/reader.hpp"
+#include "host/highlights.hpp"
 #include <QApplication>
 #include <QCloseEvent>
 #include <QCursor>
@@ -26,12 +28,15 @@
 #include <QStandardPaths>
 #include <QStyleHints>
 #include <QStyleFactory>
+#include <QStyle>
 #include <QTextEdit>
 #include <QThreadPool>
 #include <QToolButton>
 #include <QVBoxLayout>
 #include <QUrl>
 #include <QPointer>
+#include <QMouseEvent>
+#include <QWindow>
 #include <mmsystem.h>
 #include <objbase.h>
 #include <stdexcept>
@@ -67,9 +72,9 @@ QPushButton* button(const QString& s, QLayout* l) {
 }
 } // namespace
 Sidebar::Sidebar(QString project) : db_(project), jobs_(this, project) {
+    highlights_ = std::make_unique<voice::HostHighlights>();
     setWindowTitle("语音批注");
-    setWindowFlags(Qt::Tool | Qt::WindowStaysOnTopHint | Qt::WindowCloseButtonHint |
-                   Qt::WindowTitleHint);
+    setWindowFlags(Qt::Tool | Qt::WindowStaysOnTopHint | Qt::FramelessWindowHint);
     setAttribute(Qt::WA_ShowWithoutActivating);
     resize(336, 640);
     buildUi();
@@ -97,6 +102,8 @@ Sidebar::Sidebar(QString project) : db_(project), jobs_(this, project) {
     follower_->setCompactCallback([this](bool compact) {
         body_->setVisible(!compact);
         rail_->setVisible(compact);
+        if (compact)
+            selectionPopup_->hide();
     });
     selectionTimer_.setSingleShot(true);
     selectionTimer_.setInterval(90);
@@ -117,6 +124,10 @@ Sidebar::Sidebar(QString project) : db_(project), jobs_(this, project) {
         }
         bool down = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
         if (down && !selecting_) {
+            POINT point{};
+            GetCursorPos(&point);
+            if (GetAncestor(WindowFromPoint(point), GA_ROOT) != host_)
+                return;
             frozen_.reset();
             ++selectionGeneration_;
             selectionPopup_->hide();
@@ -134,6 +145,12 @@ Sidebar::Sidebar(QString project) : db_(project), jobs_(this, project) {
     updateControls();
 }
 Sidebar::~Sidebar() {
+    if (pdf_) {
+        pdf_->onWindowChanged = {};
+        pdf_->onSelectionChanged = {};
+        disconnect(pdf_, nullptr, this, nullptr);
+        delete pdf_.data();
+    }
     UnregisterHotKey(reinterpret_cast<HWND>(winId()), 1);
     PlaySoundW(nullptr, nullptr, 0);
     QFile::remove(db_.root() + "/tmp/playback.wav");
@@ -149,10 +166,21 @@ void Sidebar::guard(std::function<void()> f) {
 void Sidebar::status(QString s) {
     status_->setText(s);
     status_->setToolTip(s);
+    compactStatus_->setText(compactStatus_->fontMetrics().elidedText(s, Qt::ElideRight, 202));
+    compactStatus_->setToolTip(s);
+}
+bool Sidebar::eventFilter(QObject* sender, QEvent* event) {
+    if (event->type() == QEvent::MouseButtonPress &&
+        static_cast<QMouseEvent*>(event)->button() == Qt::LeftButton && !host_ && windowHandle()) {
+        windowHandle()->startSystemMove();
+        return true;
+    }
+    return QWidget::eventFilter(sender, event);
 }
 void Sidebar::buildUi() {
     QApplication::setStyle(QStyleFactory::create("Fusion"));
     auto* outer = new QVBoxLayout(this);
+    outer->setSizeConstraint(QLayout::SetNoConstraint);
     outer->setContentsMargins(0, 0, 0, 0);
     body_ = new QWidget;
     outer->addWidget(body_);
@@ -162,9 +190,14 @@ void Sidebar::buildUi() {
     auto* top = new QHBoxLayout;
     auto* heading = new QLabel("语音批注");
     heading->setObjectName("heading");
+    heading->installEventFilter(this);
     top->addWidget(heading);
     top->addStretch();
     auto* open = button("打开", top);
+    auto* fold = button("收起", top);
+    fold->setObjectName("foldToolbar");
+    fold->setToolTip("收起为悬浮录音栏");
+    connect(fold, &QPushButton::clicked, this, [this] { follower_->fold(); });
     menu_ = new QMenu(this);
     auto* more = new QToolButton;
     more->setText("更多");
@@ -203,6 +236,7 @@ void Sidebar::buildUi() {
     });
     auto* row = new QHBoxLayout;
     global_ = button("开始全局录音", row);
+    global_->setFocusPolicy(Qt::TabFocus);
     time_ = new QLabel("00:00");
     time_->setObjectName("time");
     row->addStretch();
@@ -215,6 +249,7 @@ void Sidebar::buildUi() {
     selection_->setMaximumHeight(44);
     bounds->addWidget(selection_);
     local_ = button("开始选区批注", bounds);
+    local_->setFocusPolicy(Qt::TabFocus);
     local_->setObjectName("primary");
     connect(local_, &QPushButton::clicked, this, run(&Sidebar::toggleClip));
     list_ = new QListWidget;
@@ -276,25 +311,7 @@ void Sidebar::buildUi() {
         }
     });
     menu_->addAction("读取当前选区", this, [this] { requestSelection(); });
-    menu_->addAction("安装 VS Code 适配", this, [this] {
-        auto root = QCoreApplication::applicationDirPath();
-        auto script = QDir(root).filePath("scripts/install-editor.ps1");
-        if (!QFileInfo::exists(script)) {
-            status("请从完整便携目录中运行程序");
-            return;
-        }
-        auto* installer = new QProcess(this);
-        installer->setCreateProcessArgumentsModifier(
-            [](QProcess::CreateProcessArguments* a) { a->flags |= CREATE_NO_WINDOW; });
-        connect(installer, &QProcess::finished, this, [this, installer](int code, QProcess::ExitStatus) {
-            status(code == 0 ? "VS Code 适配已安装，请在编辑器中重新加载窗口"
-                             : "扩展安装失败 · " +
-                                   QString::fromLocal8Bit(installer->readAllStandardError()).right(180));
-            installer->deleteLater();
-        });
-        installer->start("powershell.exe", {"-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script,
-                                            "-Editor", "VSCode", "-SourceRoot", root});
-    });
+    menu_->addAction("安装 VS Code 适配", this, &Sidebar::installCodeBridge);
     menu_->addAction("连接 MATLAB 编辑器…", this, [this] {
         auto bridge = QDir(QCoreApplication::applicationDirPath())
                           .absoluteFilePath("bridges/matlab")
@@ -365,10 +382,39 @@ void Sidebar::buildUi() {
         refresh();
     });
     menu_->addAction("还原这条批注", this, [this] { guard([this] { changeNote(true); }); });
+    menu_->addSeparator();
+    menu_->addAction("退出语音批注", this, &QWidget::close);
     rail_ = new QWidget;
+    rail_->setObjectName("readingToolbar");
     auto* railLayout = new QVBoxLayout(rail_);
-    railLayout->setContentsMargins(1, 2, 1, 2);
-    railButton_ = button("批\n注", railLayout);
+    railLayout->setContentsMargins(8, 5, 8, 5);
+    railLayout->setSpacing(2);
+    auto* buttons = new QHBoxLayout;
+    buttons->setSpacing(5);
+    railLayout->addLayout(buttons);
+    compactGlobal_ = button("全局录音", buttons);
+    compactClip_ = button("选区批注", buttons);
+    auto* expand = button("展开", buttons);
+    compactGlobal_->setObjectName("compactGlobal");
+    compactClip_->setObjectName("compactClip");
+    expand->setObjectName("expandToolbar");
+    expand->setToolTip("展开完整批注栏");
+    for (auto* b : {compactGlobal_, compactClip_, expand})
+        b->setFocusPolicy(Qt::NoFocus);
+    connect(compactGlobal_, &QPushButton::clicked, this, run(&Sidebar::startGlobal));
+    connect(compactClip_, &QPushButton::clicked, this, run(&Sidebar::toggleClip));
+    connect(expand, &QPushButton::clicked, this, [this] { follower_->align(true); });
+    auto* recordState = new QHBoxLayout;
+    compactStatus_ = new QLabel("在原文中选取内容");
+    compactStatus_->setTextFormat(Qt::PlainText);
+    compactStatus_->setObjectName("muted");
+    compactStatus_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    compactStatus_->installEventFilter(this);
+    compactTime_ = new QLabel("00:00");
+    compactTime_->setObjectName("time");
+    recordState->addWidget(compactStatus_, 1);
+    recordState->addWidget(compactTime_);
+    railLayout->addLayout(recordState);
     outer->addWidget(rail_);
     rail_->hide();
     selectionPopup_ = new QPushButton("语音批注", this);
@@ -382,14 +428,12 @@ void Sidebar::buildUi() {
         selectionPopup_->hide();
         guard([this] { toggleClip(); });
     });
-    connect(railButton_, &QPushButton::clicked, this, [this] { follower_->align(true); });
     tray_ = new QSystemTrayIcon(qApp->windowIcon(), this);
     tray_->setToolTip("语音批注");
     auto* tm = new QMenu(this);
     tm->addAction("显示批注栏", this, [this] {
         show();
-        if (host_)
-            follower_->align(true);
+        follower_->align(true);
         raise();
     });
     tm->addAction("结束录音", this, run(&Sidebar::finishRecording));
@@ -399,8 +443,7 @@ void Sidebar::buildUi() {
     connect(tray_, &QSystemTrayIcon::activated, this, [this](auto r) {
         if (r == QSystemTrayIcon::Trigger) {
             show();
-            if (host_)
-                follower_->align(true);
+            follower_->align(true);
         }
     });
     applyTheme();
@@ -431,6 +474,11 @@ void Sidebar::applyTheme() {
                 "%4;border-radius:6px;padding:5px 8px} "
                 "QToolButton::menu-indicator{image:none;width:0px} "
                 "QPushButton:hover,QToolButton:hover{border-color:#7297D3} "
+                "QWidget#readingToolbar{background:%3;border:1px solid %4;} "
+                "QPushButton#compactClip{background:#245BCC;color:white;border-color:#245BCC;font-"
+                "weight:600} "
+                "QPushButton[recording=true]{background:#a93441;color:white;border-color:#a93441} "
+                "QPushButton#compactClip[recording=true]{background:#a93441;border-color:#a93441} "
                 "QPushButton#primary{color:white;background:#245BCC;border:1px solid "
                 "#245BCC;padding:7px;font-weight:600} "
                 "QPushButton:disabled,QPushButton#primary:disabled{color:%2;background:%5;border:1px "
@@ -443,9 +491,10 @@ void Sidebar::applyTheme() {
             .arg(ink, muted, surface, line, selected));
 }
 void Sidebar::chooseFile() {
-    auto file = QFileDialog::getOpenFileName(this, "打开审阅文件", {},
-                                             "审阅文件 (*.docx *.doc *.xlsx *.xls *.pptx *.ppt *.m *.py "
-                                             "*.md *.cpp *.cc *.cxx *.h *.hpp *.c *.txt);;所有文件 (*)");
+    auto file = QFileDialog::getOpenFileName(
+        this, "打开审阅文件", {},
+        "审阅文件 (*.pdf *.docx *.doc *.xlsx *.xls *.pptx *.ppt *.m *.py "
+        "*.md *.markdown *.cpp *.cc *.cxx *.h *.hh *.hpp *.hxx *.c *.txt);;所有文件 (*)");
     if (!file.isEmpty())
         openFile(file);
 }
@@ -456,7 +505,49 @@ void Sidebar::openFile(const QString& file) {
     }
     auto p = normal(file);
     auto ext = QFileInfo(p).suffix().toLower();
-    const QStringList code = {"py", "md", "cpp", "cc", "cxx", "h", "hpp", "c"};
+    if (ext == "pdf") {
+        auto reader = std::make_unique<PdfReader>(p);
+        if (pdf_)
+            pdf_->close();
+        pdf_ = reader.release();
+        pdf_->setAttribute(Qt::WA_DeleteOnClose);
+        auto window = reinterpret_cast<HWND>(pdf_->winId());
+        opening_.clear();
+        openTimer_.stop();
+        document_ = p;
+        documentId_ = Store::fileIdentity(p);
+        sourceBound_ = !documentId_.isEmpty();
+        pdf_->onSelectionChanged = [this, window] {
+            if (host_ == window)
+                selectionTimer_.start();
+        };
+        pdf_->onWindowChanged = [this, window] {
+            if (host_ != window)
+                return;
+            if (IsIconic(window))
+                hide();
+            else {
+                if (GetForegroundWindow() == window)
+                    show();
+                follower_->align();
+            }
+        };
+        connect(pdf_, &QObject::destroyed, this, [this, window] {
+            if (host_ == window) {
+                closeSource();
+                show();
+            }
+        });
+        pdf_->show();
+        pdf_->raise();
+        pdf_->activateWindow();
+        bind(window);
+        show();
+        refresh();
+        status("在 PDF 页面上拖选文字");
+        return;
+    }
+    const QStringList code = {"py", "md", "markdown", "cpp", "cc", "cxx", "h", "hh", "hpp", "hxx", "c"};
     bool ok = false;
     if (code.contains(ext)) {
         auto exe = QStandardPaths::findExecutable("code.exe");
@@ -475,6 +566,8 @@ void Sidebar::openFile(const QString& file) {
         status("未能打开文件，请从原软件打开后绑定窗口");
         return;
     }
+    if (pdf_)
+        pdf_->close();
     ++selectionGeneration_;
     host_ = nullptr;
     frozen_.reset();
@@ -539,6 +632,7 @@ void Sidebar::bind(HWND w) {
     frozen_.reset();
     host_ = w;
     follower_->attach(w);
+    syncHighlights();
     gestureTimer_.start();
     updateControls();
 }
@@ -558,7 +652,7 @@ void Sidebar::foreground(HWND w) {
         requestSelection();
         return;
     }
-    if (w == host_) {
+    if (host_ && (w == host_ || GetAncestor(w, GA_ROOTOWNER) == host_)) {
         show();
         follower_->align();
         selectionTimer_.start();
@@ -583,8 +677,90 @@ void Sidebar::closeSource() {
     selectionPopup_->hide();
     gestureTimer_.stop();
     follower_->attach(nullptr);
+    syncHighlights();
     updateControls();
     status("原窗口已关闭，批注仍可回听");
+}
+std::function<std::optional<voice::Selection>()> Sidebar::selectionReader(HWND window) {
+    if (pdf_ && reinterpret_cast<HWND>(pdf_->winId()) == window) {
+        auto selected = pdf_->selection();
+        return [selected = std::move(selected)] { return selected; };
+    }
+    return [window, identifyDocument = document_.isEmpty()]() -> std::optional<voice::Selection> {
+        try {
+            return voice::captureSelection(window);
+        } catch (const std::exception&) {
+            if (!identifyDocument)
+                throw;
+            auto path = voice::documentPath(window);
+            if (path.empty())
+                throw;
+            return voice::Selection{std::move(path), {}, {}, {}, {}};
+        }
+    };
+}
+void Sidebar::syncHighlights() {
+    std::vector<voice::Selection> marks;
+    if (host_ && sourceBound_ && documentId_ == Store::fileIdentity(document_)) {
+        for (const auto& n : db_.groupItems(document_, documentId_)) {
+            if (n.kind == "clip" && !n.token.isEmpty() && n.anchorState != "原文已删除")
+                marks.push_back({n.document.toStdWString(), n.host.toStdWString(),
+                                 n.location.toStdWString(), n.quote.toStdWString(),
+                                 n.token.toStdWString()});
+        }
+    }
+    bool localPdf = pdf_ && reinterpret_cast<HWND>(pdf_->winId()) == host_;
+    if (pdf_) {
+        QList<voice::Selection> pdfMarks;
+        if (localPdf)
+            pdfMarks.assign(marks.begin(), marks.end());
+        pdf_->setHighlights(pdfMarks);
+    }
+    if (localPdf) {
+        highlights_->set(nullptr, {}, {});
+        return;
+    }
+    std::erase_if(marks, [](const voice::Selection& s) {
+        return !s.token.starts_with(L"of2.") && !s.token.starts_with(L"vsc.");
+    });
+    highlights_->set(host_, document_.toStdWString(), std::move(marks));
+}
+void Sidebar::installCodeBridge() {
+    if (codeSetupRunning_)
+        return;
+    codeSetupAttempted_ = true;
+    const auto root = QCoreApplication::applicationDirPath();
+    const auto script = QDir(root).filePath("scripts/install-editor.ps1");
+    if (!QFileInfo::exists(script)) {
+        status("便携包中缺少 VS Code 适配安装组件");
+        return;
+    }
+    codeSetupRunning_ = true;
+    status("正在连接 VS Code · 安装本地选区适配");
+    auto* installer = new QProcess(this);
+    installer->setCreateProcessArgumentsModifier(
+        [](QProcess::CreateProcessArguments* a) { a->flags |= CREATE_NO_WINDOW; });
+    connect(installer, &QProcess::errorOccurred, this, [this, installer](QProcess::ProcessError err) {
+        if (err == QProcess::FailedToStart) {
+            codeSetupRunning_ = false;
+            status("无法启动 VS Code 适配安装 · " + installer->errorString());
+            installer->deleteLater();
+        }
+    });
+    connect(installer, &QProcess::finished, this, [this, installer](int code, QProcess::ExitStatus) {
+        codeSetupRunning_ = false;
+        if (code == 0) {
+            if (waitingForCode_ || recording_.isEmpty())
+                status("VS Code 适配已就绪，如仍待连接，请重新加载编辑器窗口");
+            selectionTimer_.start();
+        } else {
+            status("VS Code 适配安装失败 · " +
+                   QString::fromLocal8Bit(installer->readAllStandardError()).right(180));
+        }
+        installer->deleteLater();
+    });
+    installer->start("powershell.exe", {"-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script,
+                                        "-Editor", "VSCode", "-SourceRoot", root});
 }
 void Sidebar::requestSelection(bool forClip) {
     if (!host_ || !IsWindow(host_)) {
@@ -598,15 +774,16 @@ void Sidebar::requestSelection(bool forClip) {
     }
     busyCapture_ = true;
     auto window = host_;
+    auto read = selectionReader(window);
     auto gen = selectionGeneration_;
     auto action = operation_;
     QPointer<Sidebar> self(this);
-    QThreadPool::globalInstance()->start([self, window, gen, action, forClip] {
+    QThreadPool::globalInstance()->start([self, window, gen, action, forClip, read] {
         auto init = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
         std::optional<voice::Selection> s;
         QString error;
         try {
-            s = voice::captureSelection(window);
+            s = read();
         } catch (const std::exception& e) {
             error = QString::fromUtf8(e.what());
         }
@@ -620,27 +797,35 @@ void Sidebar::requestSelection(bool forClip) {
                 auto& a = *self;
                 a.busyCapture_ = false;
                 if (a.host_ == window && a.selectionGeneration_ == gen) {
+                    if (s && !s->path.empty() &&
+                        (a.document_.isEmpty() ||
+                         (a.recording_.isEmpty() && !same(a.document_, q(s->path))))) {
+                        a.document_ = normal(q(s->path));
+                        a.documentId_ = Store::fileIdentity(a.document_);
+                        a.sourceBound_ = !a.documentId_.isEmpty();
+                        a.refresh();
+                        if (s->quote.empty() && a.sourceBound_)
+                            a.status("已连接文档，可开始全局录音");
+                    }
                     if (s && !s->path.empty() && !s->quote.empty()) {
-                        if (a.document_.isEmpty()) {
-                            a.document_ = normal(q(s->path));
-                            a.documentId_ = Store::fileIdentity(a.document_);
-                            a.sourceBound_ = !a.documentId_.isEmpty();
-                            a.refresh();
-                        }
                         if (same(a.document_, q(s->path)) && a.checkSource()) {
                             a.frozen_ = s;
+                            if (a.waitingForCode_ && s->host == L"VS Code") {
+                                a.waitingForCode_ = false;
+                                if (a.recording_.isEmpty())
+                                    a.status("VS Code 已连接，可以开始选区批注");
+                            }
                             a.selection_->setText(q(s->location) + "  " + q(s->quote).left(80));
                             a.file_->setText(QFileInfo(a.document_).fileName());
+                            if (a.rail_->isVisible() && !a.pendingClip_ && a.clip_.isEmpty()) {
+                                const auto preview = q(s->quote).simplified();
+                                a.compactStatus_->setText(a.compactStatus_->fontMetrics().elidedText(
+                                    preview, Qt::ElideRight, 202));
+                                a.compactStatus_->setToolTip(a.selection_->text());
+                            }
                             if (forClip && a.pendingClip_ && action == a.operation_) {
-                                if (a.expected_ && s->location == a.expected_->location &&
-                                    s->quote == a.expected_->quote && s->host == a.expected_->host &&
-                                    s->token == a.expected_->token)
-                                    a.guard([&] { a.accepted(*a.expected_); });
-                                else {
-                                    a.abandonPending();
-                                    a.status("选区已变化，请核对当前摘录后重新开始");
-                                }
-                            } else if (!a.pendingClip_ && a.clip_.isEmpty() &&
+                                a.guard([&] { a.accepted(*s); });
+                            } else if (!a.pendingClip_ && a.clip_.isEmpty() && !a.rail_->isVisible() &&
                                        GetForegroundWindow() == window) {
                                 POINT pt;
                                 GetCursorPos(&pt);
@@ -653,16 +838,27 @@ void Sidebar::requestSelection(bool forClip) {
                         } else {
                             a.frozen_.reset();
                             a.selection_->setText("当前文件身份已变化或无法确认，请重新绑定");
-                            if (forClip)
+                            if (forClip) {
                                 a.abandonPending();
+                                a.status("当前选区属于其他文件，请打开该文件再录音");
+                            }
                         }
                     } else {
                         a.frozen_.reset();
-                        a.selection_->setText("请选择原文");
+                        const bool codeUnavailable = error == "VS Code bridge unavailable";
+                        if (codeUnavailable)
+                            a.waitingForCode_ = true;
+                        auto hint =
+                            codeUnavailable
+                                ? QStringLiteral("VS Code 适配待连接，请重新加载编辑器窗口并显示状态栏")
+                                : QStringLiteral("请选择原文");
+                        a.selection_->setText(hint);
                         if (forClip) {
                             a.abandonPending();
-                            a.status(error.isEmpty() ? "未取得选区" : error);
+                            a.status(codeUnavailable || error.isEmpty() ? hint : error);
                         }
+                        if (codeUnavailable && !a.codeSetupAttempted_)
+                            a.installCodeBridge();
                     }
                 }
                 if (forClip && a.pendingClip_ && action == a.operation_ &&
@@ -681,19 +877,41 @@ void Sidebar::requestSelection(bool forClip) {
 }
 void Sidebar::updateControls() {
     bool running = !recording_.isEmpty();
-    global_->setText(full_.isEmpty() ? "开始全局录音" : "结束全局录音");
-    global_->setEnabled(!full_.isEmpty() || (!running && sourceBound_));
+    global_->setText(checkingGlobal_ ? "正在读取文档…"
+                                     : (full_.isEmpty() ? "开始全局录音" : "结束全局录音"));
+    global_->setEnabled(!checkingGlobal_ &&
+                        (!full_.isEmpty() || sourceBound_ || (host_ && document_.isEmpty())));
     local_->setText(pendingClip_ || !clip_.isEmpty() ? "结束这条批注" : "开始选区批注");
-    local_->setEnabled((host_ && sourceBound_) || pendingClip_ || !clip_.isEmpty());
-    railButton_->setText(running ? "●\n录音" : "批\n注");
+    local_->setEnabled((host_ && (sourceBound_ || document_.isEmpty())) || pendingClip_ ||
+                       !clip_.isEmpty());
+    syncToolbar();
     if (running && !clock_.isActive())
         clock_.start();
     else if (!running)
         clock_.stop();
-    if (!running)
+    if (!running) {
         time_->setText("00:00");
+        compactTime_->setText("00:00");
+    }
     tray_->setToolTip(running ? "正在录音 · " + QFileInfo(document_).fileName() : "语音批注");
     docs_->setEnabled(!running);
+}
+void Sidebar::syncToolbar() {
+    auto sync = [](QPushButton* small, QPushButton* full, bool active, const QString& text) {
+        small->setText(text);
+        small->setToolTip(full->text());
+        small->setAccessibleName(full->text());
+        small->setEnabled(full->isEnabled());
+        if (small->property("recording").toBool() != active) {
+            small->setProperty("recording", active);
+            small->style()->unpolish(small);
+            small->style()->polish(small);
+        }
+    };
+    sync(compactGlobal_, global_, !full_.isEmpty(),
+         checkingGlobal_ ? "连接中" : (full_.isEmpty() ? "全局录音" : "结束全局"));
+    bool active = pendingClip_ || !clip_.isEmpty();
+    sync(compactClip_, local_, active, active ? "结束选区" : "选区批注");
 }
 bool Sidebar::checkSource() {
     if (sourceBound_ && !documentId_.isEmpty() && documentId_ == Store::fileIdentity(document_))
@@ -701,6 +919,7 @@ bool Sidebar::checkSource() {
     if (sourceBound_) {
         sourceBound_ = false;
         loadDocumentGroups();
+        syncHighlights();
     }
     frozen_.reset();
     selectionPopup_->hide();
@@ -754,6 +973,10 @@ void Sidebar::refresh(const QString& prefer) {
     int row = -1;
     for (const auto& n : db_.groupItems(document_, documentId_, trash_)) {
         auto title = n.kind == "full" ? QString("全局录音") : n.location + "  " + n.quote.left(28);
+        if (sourceBound_ && !trash_ && n.kind == "clip" && n.token.isEmpty() &&
+            (n.host == "Microsoft Word" || n.host == "Microsoft Excel" ||
+             n.host == "Microsoft PowerPoint" || n.host == "VS Code"))
+            title += " · 待绑定高亮";
         if (n.interrupted)
             title += " · 已中断";
         auto* item = new QListWidgetItem(ts(n.start) + "   " + title, list_);
@@ -765,6 +988,7 @@ void Sidebar::refresh(const QString& prefer) {
     editingView_ = false;
     display();
     updateControls();
+    syncHighlights();
 }
 std::optional<Note> Sidebar::current() const {
     if (!list_->currentItem())
@@ -789,12 +1013,87 @@ void Sidebar::display() {
     editingView_ = before;
 }
 void Sidebar::startGlobal() {
+    if (checkingGlobal_)
+        return;
     if (!full_.isEmpty()) {
-        finishRecording();
+        if (clip_.isEmpty() && !pendingClip_)
+            finishRecording();
+        else {
+            const auto id = full_;
+            db_.requestEnd(id, recorder_.position());
+            db_.finish(id, recorder_.mark());
+            full_.clear();
+            refresh(clip_);
+            status("全局录音已保存 · 选区批注继续");
+        }
         return;
     }
-    if (document_.isEmpty() || !recording_.isEmpty() || !checkSource())
+    const qint64 start = recording_.isEmpty() ? 0 : recorder_.position();
+    if (!host_ || (pdf_ && reinterpret_cast<HWND>(pdf_->winId()) == host_)) {
+        beginGlobal(start);
         return;
+    }
+    checkingGlobal_ = true;
+    updateControls();
+    status("正在读取当前文档");
+    auto window = host_;
+    auto session = recording_;
+    auto opened = document_;
+    QPointer<Sidebar> view(this);
+    QThreadPool::globalInstance()->start([view, window, session, opened, start] {
+        QString path, error;
+        try {
+            path = q(voice::documentPath(window));
+        } catch (const std::exception& ex) {
+            error = QString::fromUtf8(ex.what());
+        }
+        QMetaObject::invokeMethod(
+            qApp,
+            [view, window, session, opened, start, path, error] {
+                if (!view)
+                    return;
+                auto& a = *view;
+                a.checkingGlobal_ = false;
+                a.updateControls();
+                if (window != a.host_ || session != a.recording_ || !IsWindow(window)) {
+                    a.status("当前文档或录音已切换，请重新开始");
+                    return;
+                }
+                if (path.isEmpty()) {
+                    // A global-only editor can still record the file explicitly opened in this window.
+                    bool named =
+                        !opened.isEmpty() && same(opened, a.document_) &&
+                        caption(window).contains(QFileInfo(opened).fileName(), Qt::CaseInsensitive);
+                    if (!named || (!error.isEmpty() && error != "VS Code bridge unavailable")) {
+                        a.status("请从批注栏打开要录音的文件");
+                        return;
+                    }
+                } else if (a.document_.isEmpty() || !same(a.document_, path)) {
+                    if (!a.recording_.isEmpty()) {
+                        a.status("选区仍在原文件录制，请结束后切换文档");
+                        return;
+                    }
+                    a.document_ = normal(path);
+                    a.documentId_ = Store::fileIdentity(a.document_);
+                    a.sourceBound_ = !a.documentId_.isEmpty();
+                    ++a.selectionGeneration_;
+                    a.frozen_.reset();
+                    a.refresh();
+                }
+                a.guard([&] { a.beginGlobal(start); });
+            },
+            Qt::QueuedConnection);
+    });
+}
+void Sidebar::beginGlobal(qint64 start) {
+    if (document_.isEmpty() || !checkSource())
+        return;
+    if (!recording_.isEmpty()) {
+        full_ = db_.addGlobal(recording_, start);
+        refresh(clip_);
+        status("全局和选区正在录音");
+        return;
+    }
     auto id = db_.begin(document_, true, documentId_);
     try {
         startInput(id);
@@ -810,7 +1109,7 @@ void Sidebar::startGlobal() {
 void Sidebar::toggleClip() {
     if (pendingClip_) {
         if (stopAt_ < 0) {
-            stopAt_ = recorder_.mark();
+            stopAt_ = recording_.isEmpty() ? 0 : recorder_.mark();
             status("已记下结束位置");
         }
         return;
@@ -819,25 +1118,23 @@ void Sidebar::toggleClip() {
         endClip();
         return;
     }
-    if (!checkSource())
+    if (!document_.isEmpty() && !checkSource())
         return;
     if (!host_ || !IsWindow(host_)) {
         status("请先绑定原软件窗口");
         return;
     }
-    if (!frozen_) {
-        requestSelection();
-        status("正在读取选区；请核对侧栏摘录后开始");
-        return;
-    }
-    // The displayed selection is the immutable capture the user is annotating.
-    const auto chosen = *frozen_;
-    if (document_.isEmpty())
-        document_ = normal(q(chosen.path));
-    if (!same(document_, q(chosen.path))) {
-        status("请重新选取当前文档中的内容");
-        return;
-    }
+    if (sourceBound_)
+        beginClipAudio();
+    stopAt_ = -1;
+    ++operation_;
+    pendingClip_ = true;
+    selectionPopup_->hide();
+    status("正在获取本次批注的选区…");
+    updateControls();
+    requestSelection(true);
+}
+void Sidebar::beginClipAudio() {
     if (recording_.isEmpty()) {
         auto id = db_.begin(document_, false, documentId_);
         try {
@@ -850,14 +1147,6 @@ void Sidebar::toggleClip() {
         start_ = 0;
     } else
         start_ = recorder_.position();
-    stopAt_ = -1;
-    ++operation_;
-    pendingClip_ = true;
-    expected_ = chosen;
-    selectionPopup_->hide();
-    status("正在核对并录制选区");
-    updateControls();
-    requestSelection(true);
 }
 void Sidebar::startInput(const QString& id) {
     auto dir = db_.audioDir(id).toStdWString();
@@ -874,6 +1163,8 @@ void Sidebar::accepted(const voice::Selection& s) {
         return;
     }
     try {
+        if (recording_.isEmpty())
+            beginClipAudio();
         clip_ =
             db_.addClip(recording_, document_, q(s.location), q(s.quote), q(s.token), start_, q(s.host));
     } catch (...) {
@@ -895,7 +1186,7 @@ void Sidebar::abandonPending() {
     ++operation_;
     if (full_.isEmpty() && !recording_.isEmpty()) {
         auto id = recording_;
-        recorder_.stop();
+        db_.closeRecording(id, recorder_.stop());
         recording_.clear();
         db_.discardEmptyRecording(id);
     }
@@ -908,14 +1199,20 @@ void Sidebar::endClip() {
     auto end = stopAt_ >= 0 ? stopAt_ : recorder_.position();
     db_.requestEnd(id, end);
     auto committed = full_.isEmpty() ? recorder_.stop() : recorder_.mark();
-    db_.finish(id, qMin<qint64>(end, committed));
+    const auto finalSample = qMin<qint64>(end, committed);
+    db_.finish(id, finalSample);
     if (full_.isEmpty()) {
         db_.closeRecording(recording_, committed);
+        if (finalSample <= start_)
+            db_.discardEmptyRecording(recording_);
         recording_.clear();
     }
     clip_.clear();
     stopAt_ = -1;
-    status(full_.isEmpty() ? "已保存批注" : "已保存批注 · 全局录音继续");
+    if (finalSample <= start_)
+        status(full_.isEmpty() ? "录音太短，请再录一次" : "选区录音太短 · 全局录音继续");
+    else
+        status(full_.isEmpty() ? "已保存批注" : "已保存批注 · 全局录音继续");
     refresh(id);
 }
 void Sidebar::finishRecording() {
@@ -934,6 +1231,8 @@ void Sidebar::finishRecording() {
     auto committed = recorder_.stop();
     if (!clip_.isEmpty())
         db_.finish(clip_, qMin<qint64>(e, committed));
+    if (!full_.isEmpty())
+        db_.finish(full_, qMin<qint64>(e, committed));
     db_.closeRecording(r, committed);
     clip_.clear();
     full_.clear();
@@ -962,6 +1261,7 @@ void Sidebar::tick() {
         return;
     }
     time_->setText("● " + ts(recorder_.position()));
+    compactTime_->setText(time_->text());
 }
 void Sidebar::play() {
     auto n = current();
@@ -1018,18 +1318,30 @@ void Sidebar::goTo() {
         status("创建时的位置 · " + n->location + "，可在原软件中重新选取并绑定");
         return;
     }
-    voice::Selection s{n->document.toStdWString(),
-                       {},
-                       n->location.toStdWString(),
-                       n->quote.toStdWString(),
-                       n->token.toStdWString()};
+    voice::Selection s{n->document.toStdWString(), n->host.toStdWString(), n->location.toStdWString(),
+                       n->quote.toStdWString(), n->token.toStdWString()};
+    if (pdf_ && reinterpret_cast<HWND>(pdf_->winId()) == host_) {
+        status(pdf_->reveal(s) ? "已定位到 PDF 原文" : "这条批注属于其他版本的 PDF");
+        return;
+    }
+    if (s.token.starts_with(L"of2.")) {
+        status(voice::revealOffice(host_, s) ? "已定位到原文" : "文档已变更，请核对原文并重新绑定");
+        return;
+    }
+    if (s.token.starts_with(L"src2.")) {
+        status(voice::revealSource(host_, s) ? "已在编辑器中选中原文" : "请核对当前文件版本并重新绑定");
+        return;
+    }
     if (voice::anchorState(host_, s) == voice::AnchorState::Deleted) {
         db_.markSourceDeleted(n->id);
         refresh(n->id);
         status("原文已删除，可保留记录或删除此条批注");
-    } else
-        status(voice::revealVerified(host_, s) ? "当前原文选区已核实"
-                                               : "当前无法确认原位置 · " + n->location);
+    } else if (voice::revealVerified(host_, s))
+        status("当前原文选区已核实");
+    else if (s.token.starts_with(L"vsc.") && voice::revealCandidate(host_, s))
+        status("已显示编辑器中的批注位置");
+    else
+        status("当前无法确认原位置 · " + n->location);
 }
 void Sidebar::rebind() {
     auto n = current();
@@ -1047,7 +1359,7 @@ void Sidebar::rebind() {
         status("选区已变化，请重新确认");
         return;
     }
-    db_.rebind(n->id, q(chosen.location), q(chosen.quote), q(chosen.token));
+    db_.rebind(n->id, q(chosen.location), q(chosen.quote), q(chosen.token), q(chosen.host));
     refresh(n->id);
     status("已记录新的绑定位置");
 }
@@ -1207,13 +1519,21 @@ void Sidebar::exportNotes() {
 }
 bool Sidebar::nativeEvent(const QByteArray& type, void* ptr, qintptr* result) {
     auto* m = static_cast<MSG*>(ptr);
+    if (m->message == WM_MOUSEACTIVATE && rail_) {
+        auto* hit = childAt(mapFromGlobal(QCursor::pos()));
+        if (rail_->isVisible() || hit == local_ || hit == global_) {
+            *result = MA_NOACTIVATE;
+            return true;
+        }
+    }
     if (follower_ && m->message == Follower::eventMessage) {
         follower_->dispatch(UINT(m->wParam), reinterpret_cast<HWND>(m->lParam));
         *result = 0;
         return true;
     }
     if (m->message == WM_HOTKEY && m->wParam == 1) {
-        if ((host_ && GetAncestor(GetForegroundWindow(), GA_ROOT) == host_) || !clip_.isEmpty())
+        if ((host_ && GetAncestor(GetForegroundWindow(), GA_ROOT) == host_) || pendingClip_ ||
+            !clip_.isEmpty())
             guard([this] { toggleClip(); });
         *result = 0;
         return true;

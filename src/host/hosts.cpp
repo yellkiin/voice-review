@@ -3,12 +3,14 @@
 #include <oleauto.h>
 #include <uiautomation.h>
 #include <tlhelp32.h>
+#include <wincrypt.h>
 #include <algorithm>
 #include <array>
 #include <cwctype>
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <mutex>
 #include <sstream>
 #include <stdexcept>
 #include <vector>
@@ -71,7 +73,8 @@ struct Value : VARIANT {
         return out.lVal;
     }
 };
-Value prop(IDispatch* object, const wchar_t* name, std::initializer_list<long> indices = {}) {
+Value prop(IDispatch* object, const wchar_t* name, std::initializer_list<long> indices = {},
+           WORD flags = DISPATCH_PROPERTYGET) {
     DISPID id;
     auto key = const_cast<wchar_t*>(name);
     const std::string label(name, name + wcslen(name));
@@ -83,8 +86,8 @@ Value prop(IDispatch* object, const wchar_t* name, std::initializer_list<long> i
     DISPPARAMS parameters{args.data(), nullptr, static_cast<UINT>(args.size()), 0};
     Value result;
     EXCEPINFO error{};
-    HRESULT status = object->Invoke(id, IID_NULL, LOCALE_USER_DEFAULT, DISPATCH_PROPERTYGET, &parameters,
-                                    &result, &error, nullptr);
+    HRESULT status =
+        object->Invoke(id, IID_NULL, LOCALE_USER_DEFAULT, flags, &parameters, &result, &error, nullptr);
     if (status == DISP_E_MEMBERNOTFOUND)
         status = object->Invoke(id, IID_NULL, LOCALE_USER_DEFAULT, DISPATCH_METHOD, &parameters, &result,
                                 &error, nullptr);
@@ -96,8 +99,94 @@ Value prop(IDispatch* object, const wchar_t* name, std::initializer_list<long> i
                                  std::to_string(static_cast<unsigned long>(status)) + ")");
     return result;
 }
+Value method(const Value& obj, const wchar_t* name, std::initializer_list<long> args = {}) {
+    return prop(obj.object(), name, args, DISPATCH_METHOD);
+}
 Value prop(const Value& obj, const wchar_t* name, std::initializer_list<long> args = {}) {
     return prop(obj.object(), name, args);
+}
+wstring handleStamp(HANDLE file) {
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (!GetFileInformationByHandle(file, &info))
+        return {};
+    std::wostringstream out;
+    out << std::hex << info.dwVolumeSerialNumber << '-' << info.nFileIndexHigh << '-'
+        << info.nFileIndexLow << '-' << info.ftLastWriteTime.dwHighDateTime << '-'
+        << info.ftLastWriteTime.dwLowDateTime << '-' << info.nFileSizeHigh << '-' << info.nFileSizeLow;
+    return out.str();
+}
+wstring savedFileStamp(const wstring& path, std::stop_token cancel = {}) {
+    struct Reader {
+        HANDLE file;
+        HCRYPTPROV provider{};
+        HCRYPTHASH hash{};
+        ~Reader() {
+            if (hash)
+                CryptDestroyHash(hash);
+            if (provider)
+                CryptReleaseContext(provider, 0);
+            if (file != INVALID_HANDLE_VALUE)
+                CloseHandle(file);
+        }
+    } reader{CreateFileW(path.c_str(), GENERIC_READ,
+                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                         FILE_FLAG_SEQUENTIAL_SCAN, nullptr)};
+    if (reader.file == INVALID_HANDLE_VALUE)
+        return {};
+    auto stamp = handleStamp(reader.file);
+    if (stamp.empty())
+        return {};
+    FILE_BASIC_INFO basic{};
+    bool cacheable = GetFileInformationByHandleEx(reader.file, FileBasicInfo, &basic, sizeof(basic)) &&
+                     basic.ChangeTime.QuadPart != 0;
+    struct Entry {
+        wstring generation, signature;
+    };
+    static std::mutex mutex;
+    static std::vector<Entry> cache;
+    auto generation = stamp + L":" + std::to_wstring(basic.ChangeTime.QuadPart);
+    if (cacheable) {
+        std::lock_guard guard(mutex);
+        for (const auto& e : cache)
+            if (e.generation == generation)
+                return e.signature;
+    }
+    if (!CryptAcquireContextW(&reader.provider, nullptr, nullptr, PROV_RSA_AES, CRYPT_VERIFYCONTEXT) ||
+        !CryptCreateHash(reader.provider, CALG_SHA_256, 0, 0, &reader.hash))
+        return {};
+    std::array<BYTE, 65536> buffer;
+    DWORD read{};
+    for (;;) {
+        if (cancel.stop_requested() ||
+            !ReadFile(reader.file, buffer.data(), buffer.size(), &read, nullptr))
+            return {};
+        if (!read)
+            break;
+        if (!CryptHashData(reader.hash, buffer.data(), read, 0))
+            return {};
+    }
+    FILE_BASIC_INFO end{};
+    if (handleStamp(reader.file) != stamp ||
+        (cacheable && (!GetFileInformationByHandleEx(reader.file, FileBasicInfo, &end, sizeof(end)) ||
+                       end.ChangeTime.QuadPart != basic.ChangeTime.QuadPart)))
+        return {};
+    std::array<BYTE, 32> digest{};
+    DWORD size = digest.size();
+    if (!CryptGetHashParam(reader.hash, HP_HASHVAL, digest.data(), &size, 0) || size != digest.size())
+        return {};
+    constexpr wchar_t hex[] = L"0123456789abcdef";
+    wstring signature = stamp + L"-";
+    for (auto b : digest) {
+        signature += hex[b >> 4];
+        signature += hex[b & 15];
+    }
+    if (cacheable) {
+        std::lock_guard guard(mutex);
+        if (cache.size() == 32)
+            cache.erase(cache.begin());
+        cache.push_back({generation, signature});
+    }
+    return signature;
 }
 wstring str(const Value& obj, const wchar_t* name) {
     return prop(obj, name).string();
@@ -226,6 +315,18 @@ Value officeWindow(HWND target, const wchar_t* childClass, const wchar_t* progid
     }
     fail("The supplied HWND does not own the selected Office document");
 }
+wstring officeToken(wchar_t kind, const Value& doc, const wstring& path,
+                    std::initializer_list<long> coordinates) {
+    if (!num(doc, L"Saved"))
+        return {};
+    auto stamp = savedFileStamp(path);
+    if (stamp.empty())
+        return {};
+    wstring result = wstring(L"of2.") + kind + L"." + stamp;
+    for (auto n : coordinates)
+        result += L"." + std::to_wstring(n);
+    return result;
+}
 Selection word(HWND h) {
     auto win = officeWindow(h, L"_WwG", L"Word.Application");
     auto sel = prop(win, L"Selection");
@@ -233,12 +334,10 @@ Selection word(HWND h) {
     long a = num(range, L"Start"), b = num(range, L"End"), story = num(range, L"StoryType");
     if (story != 1 || a >= b || num(sel, L"Type") != 2)
         fail("Select ordinary Word body text");
-    auto path = docPath(prop(range, L"Document"));
-    return {path,
-            L"Microsoft Word",
-            L"正文 [" + std::to_wstring(a) + L", " + std::to_wstring(b) + L")",
-            cut(str(range, L"Text")),
-            {}};
+    auto doc = prop(range, L"Document");
+    auto path = docPath(doc);
+    return {path, L"Microsoft Word", L"正文 [" + std::to_wstring(a) + L", " + std::to_wstring(b) + L")",
+            cut(str(range, L"Text")), officeToken(L'w', doc, path, {a, b})};
 }
 Selection excel(HWND h) {
     auto win = officeWindow(h, L"EXCEL7", L"Excel.Application");
@@ -263,22 +362,23 @@ Selection excel(HWND h) {
         quote += L" …";
     if (quote.empty())
         quote = L"（空白单元格）";
-    return {docPath(prop(sheet, L"Parent")),
-            L"Microsoft Excel",
-            str(sheet, L"Name") + L"!" + str(range, L"Address"),
-            cut(quote),
-            {}};
+    auto doc = prop(sheet, L"Parent");
+    auto path = docPath(doc);
+    return {path, L"Microsoft Excel", str(sheet, L"Name") + L"!" + str(range, L"Address"), cut(quote),
+            officeToken(L'x', doc, path, {num(range, L"Row"), num(range, L"Column"), rows, cols})};
 }
 Selection powerpoint(HWND h) {
     auto win = officeWindow(h, L"paneClassDC", L"PowerPoint.Application");
     auto sel = prop(win, L"Selection");
     const auto type = num(sel, L"Type");
     wstring where, quote;
+    long slideId = 0, shapeId = 0, start = 0, length = 0;
     if (type == 1) {
         auto slides = prop(sel, L"SlideRange");
         if (num(slides, L"Count") != 1)
             fail("Select one PowerPoint slide");
-        where = L"幻灯片 ID " + std::to_wstring(num(slides, L"SlideID"));
+        slideId = num(slides, L"SlideID");
+        where = L"幻灯片 ID " + std::to_wstring(slideId);
         quote = where;
     } else if (type == 2 || type == 3) {
         auto shapes = prop(sel, L"ShapeRange");
@@ -286,11 +386,14 @@ Selection powerpoint(HWND h) {
             fail("Select one shape or a text range");
         auto shape = prop(shapes, L"Item", {1});
         auto slide = prop(shape, L"Parent");
-        where = L"幻灯片 ID " + std::to_wstring(num(slide, L"SlideID")) + L" · 形状 ID " +
-                std::to_wstring(num(shape, L"Id"));
+        slideId = num(slide, L"SlideID");
+        shapeId = num(shape, L"Id");
+        where = L"幻灯片 ID " + std::to_wstring(slideId) + L" · 形状 ID " + std::to_wstring(shapeId);
         if (type == 3) {
             auto text = prop(sel, L"TextRange");
             auto a = num(text, L"Start"), n = num(text, L"Length");
+            start = a;
+            length = n;
             if (n <= 0)
                 fail("Select PowerPoint text");
             where += L" · [" + std::to_wstring(a) + L", " + std::to_wstring(a + n) + L")";
@@ -302,9 +405,12 @@ Selection powerpoint(HWND h) {
         }
     } else
         fail("Select a PowerPoint slide, shape, or text");
-    return {docPath(prop(win, L"Presentation")), L"Microsoft PowerPoint", where, cut(quote), {}};
+    auto doc = prop(win, L"Presentation");
+    auto path = docPath(doc);
+    return {path, L"Microsoft PowerPoint", where, cut(quote),
+            officeToken(L'p', doc, path, {slideId, shapeId, start, length})};
 }
-Selection visualStudio(HWND h) {
+Value visualStudioDocument(HWND h) {
     IRunningObjectTable* raw = nullptr;
     if (FAILED(GetRunningObjectTable(0, &raw)))
         fail("Visual Studio unavailable");
@@ -338,26 +444,61 @@ Selection visualStudio(HWND h) {
         app.vt = VT_DISPATCH;
         if (!matches(prop(app, L"MainWindow"), h))
             continue;
-        auto document = prop(app, L"ActiveDocument"), sel = prop(document, L"Selection");
-        auto quote = str(sel, L"Text");
-        if (quote.empty())
-            fail("Select source text in Visual Studio");
-        auto position = [](const Value& p) {
-            return std::to_wstring(num(p, L"Line")) + L"," + std::to_wstring(num(p, L"LineCharOffset"));
-        };
-        auto path = str(document, L"FullName");
-        if (!fs::path(path).is_absolute())
-            fail("Save the source file first");
-        return {path,
-                L"Microsoft Visual Studio",
-                position(prop(sel, L"TopPoint")) + L" – " + position(prop(sel, L"BottomPoint")),
-                cut(quote),
-                {}};
+        return prop(app, L"ActiveDocument");
     }
     fail("No DTE session for this Visual Studio HWND");
 }
+wstring sourceFile(const Value& document) {
+    auto path = str(document, L"FullName");
+    if (!fs::path(path).is_absolute())
+        fail("Save the source file first");
+    return path;
+}
+Selection visualStudio(HWND h) {
+    auto document = visualStudioDocument(h);
+    auto sel = prop(document, L"Selection");
+    auto quote = str(sel, L"Text");
+    if (quote.empty())
+        fail("Select source text in Visual Studio");
+    auto from = prop(sel, L"TopPoint"), to = prop(sel, L"BottomPoint");
+    auto first = std::to_wstring(num(from, L"Line")), a = std::to_wstring(num(from, L"LineCharOffset"));
+    auto last = std::to_wstring(num(to, L"Line")), b = std::to_wstring(num(to, L"LineCharOffset"));
+    auto path = sourceFile(document);
+    auto stamp = num(document, L"Saved") ? savedFileStamp(path) : wstring();
+    auto token = stamp.empty() ? wstring()
+                               : L"src2.v." + stamp + L"." + first + L"." + a + L"." + last + L"." + b;
+    return {path, L"Microsoft Visual Studio", first + L"," + a + L" – " + last + L"," + b, cut(quote),
+            token};
+}
 #include "bridged.inc"
+#include "office_marks.inc"
 } // namespace
+wstring documentPath(HWND target) {
+    if (!target || !IsWindow(target) || GetAncestor(target, GA_ROOT) != target ||
+        !IsWindowEnabled(target))
+        fail("文档窗口已关闭或暂不可用");
+    Apartment apartment;
+    const auto process = pid(target);
+    const auto exe = lower(fs::path(imagePath(process)).filename().wstring());
+    wstring path;
+    if (exe == L"winword.exe")
+        path = docPath(prop(officeView(target, L'w'), L"Document"));
+    else if (exe == L"excel.exe")
+        path = docPath(prop(prop(officeView(target, L'x'), L"ActiveSheet"), L"Parent"));
+    else if (exe == L"powerpnt.exe")
+        path = docPath(prop(officeView(target, L'p'), L"Presentation"));
+    else if (exe == L"devenv.exe")
+        path = sourceFile(visualStudioDocument(target));
+    else if (exe == L"code.exe")
+        path = codeRequest(target, L"document", L"").path;
+    else if (exe == L"matlab.exe" || exe == L"matlabwindow.exe")
+        path = matlab(target, L"document").path;
+    else
+        return {};
+    if (!fs::path(path).is_absolute() || !IsWindow(target) || pid(target) != process)
+        fail("当前窗口没有可识别的本地文档");
+    return path;
+}
 Selection captureSelection(HWND target) {
     if (!target || !IsWindow(target) || GetAncestor(target, GA_ROOT) != target ||
         !IsWindowEnabled(target))
@@ -379,7 +520,7 @@ Selection captureSelection(HWND target) {
         result = automation(target);
         auto confirmation = automation(target);
         if (result.path != confirmation.path || result.location != confirmation.location ||
-            result.quote != confirmation.quote)
+            result.quote != confirmation.quote || result.token != confirmation.token)
             fail("Host selection changed during capture");
     } else if (exe == L"code.exe")
         result = codeRequest(target, L"capture", L"");
@@ -391,6 +532,19 @@ Selection captureSelection(HWND target) {
         fail("The capture window changed");
     return result;
 }
+static wstring hexPath(const wstring& path) {
+    int size = WideCharToMultiByte(CP_UTF8, 0, path.data(), path.size(), nullptr, 0, nullptr, nullptr);
+    std::string bytes(size, 0);
+    if (size)
+        WideCharToMultiByte(CP_UTF8, 0, path.data(), path.size(), bytes.data(), size, nullptr, nullptr);
+    wstring result;
+    const wchar_t hex[] = L"0123456789abcdef";
+    for (unsigned char b : bytes) {
+        result += hex[b >> 4];
+        result += hex[b & 15];
+    }
+    return result;
+}
 static wstring actOnAnchor(HWND target, const Selection& original, const wchar_t* command) noexcept {
     try {
         if (!target || !IsWindow(target) || !IsWindowEnabled(target) ||
@@ -399,6 +553,9 @@ static wstring actOnAnchor(HWND target, const Selection& original, const wchar_t
         Apartment apartment;
         if (lower(fs::path(imagePath(pid(target))).filename().wstring()) != L"code.exe")
             return {};
+        if (!wcscmp(command, L"candidate") && !original.path.empty())
+            return codeRequest(target, L"locate", hexPath(original.path) + L"~" + original.token)
+                .location;
         return codeRequest(target, command, original.token).location;
     } catch (...) {
         return {};
@@ -417,5 +574,73 @@ AnchorState anchorState(HWND target, const Selection& original) noexcept {
     if (receipt == L"deleted")
         return AnchorState::Deleted;
     return AnchorState::Unverified;
+}
+std::vector<RECT> officeHighlightRects(HWND target, const wstring& path,
+                                       const std::vector<Selection>& notes, std::stop_token cancel) {
+    Apartment apartment;
+    return savedOfficeRects(target, path, notes, cancel);
+}
+bool revealOffice(HWND target, const Selection& original) noexcept {
+    try {
+        Apartment apartment;
+        return target && IsWindowEnabled(target) && selectSavedOffice(target, original);
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+bool revealSource(HWND target, const Selection& original) noexcept {
+    try {
+        if (!target || !IsWindowEnabled(target) || original.quote.empty())
+            return false;
+        Apartment apartment;
+        const auto exe = lower(fs::path(imagePath(pid(target))).filename().wstring());
+        const bool isMatlab = exe == L"matlab.exe" || exe == L"matlabwindow.exe";
+        if (!isMatlab && exe != L"devenv.exe")
+            return false;
+        auto path = fs::path(original.path).make_preferred().wstring();
+        auto stamp = savedFileStamp(path);
+        const wstring prefix = (isMatlab ? L"src2.m." : L"src2.v.") + stamp + L".";
+        if (stamp.empty() || !original.token.starts_with(prefix))
+            return false;
+        if (isMatlab) {
+            const auto payload = hexPath(path) + L"~" + original.token.substr(prefix.size());
+            const auto result = matlab(target, L"locate", payload);
+            return lower(result.path) == lower(path) && result.token == original.token &&
+                   result.quote == original.quote;
+        }
+        auto doc = visualStudioDocument(target);
+        if (lower(sourceFile(doc)) != lower(path) || !num(doc, L"Saved"))
+            return false;
+        auto coords = coordinates(original.token, prefix, 4);
+        if (coords.size() != 4 ||
+            std::any_of(coords.begin(), coords.end(), [](long i) { return i < 1; }))
+            return false;
+        auto sel = prop(doc, L"Selection");
+        auto start = prop(prop(sel, L"TopPoint"), L"CreateEditPoint");
+        auto end = prop(prop(sel, L"BottomPoint"), L"CreateEditPoint");
+        method(start, L"MoveToLineAndOffset", {coords[0], coords[1]});
+        method(end, L"MoveToLineAndOffset", {coords[2], coords[3]});
+        const auto count = num(end, L"AbsoluteCharOffset") - num(start, L"AbsoluteCharOffset");
+        if (count <= 0 || cut(method(start, L"GetText", {count}).string()) != original.quote ||
+            !num(doc, L"Saved") || savedFileStamp(path) != stamp)
+            return false;
+        method(doc, L"Activate");
+        method(sel, L"MoveToLineAndOffset", {coords[0], coords[1], 0});
+        method(sel, L"MoveToLineAndOffset", {coords[2], coords[3], -1});
+        const auto result = visualStudio(target);
+        return result.token == original.token && result.quote == original.quote;
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+int setCodeHighlights(HWND target, const wstring& path, const std::vector<Selection>& notes) {
+    Apartment apartment;
+    if (!target || lower(fs::path(imagePath(pid(target))).filename().wstring()) != L"code.exe")
+        return 0;
+    wstring request = hexPath(path);
+    for (auto& n : notes)
+        if (n.token.starts_with(L"vsc."))
+            request += L"~" + n.token;
+    return std::stoi(codeRequest(target, L"highlights", request).location);
 }
 } // namespace voice

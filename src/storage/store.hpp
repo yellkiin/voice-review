@@ -27,6 +27,7 @@ class Store {
                   const std::optional<QString>& expectedFileId = std::nullopt);
     QString addClip(const QString& recording, const QString& document, const QString& location,
                     const QString& quote, const QString& token, qint64 start, const QString& host = {});
+    QString addGlobal(const QString& recording, qint64 start);
     void requestEnd(const QString& note, qint64 end);
     void finish(const QString& note, qint64 end);
     void closeRecording(const QString& recording, qint64 end);
@@ -42,7 +43,8 @@ class Store {
     void correct(const QString& id, const QString& value);
     void addTranscript(const QString& id, const QString& value, const QString& provider);
     void trash(const QString& id, bool remove);
-    void rebind(const QString& id, const QString& location, const QString& quote, const QString& token);
+    void rebind(const QString& id, const QString& location, const QString& quote, const QString& token,
+                const QString& host);
     void markSourceDeleted(const QString& id);
     QStringList transcriptHistory(const QString& id) const;
     QString root() const {

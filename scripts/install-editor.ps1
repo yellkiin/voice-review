@@ -16,7 +16,7 @@ if($manifest.publisher -cne 'voice-review-local' -or $manifest.name -cne 'voice-
    $manifest.version -cnotmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' -or $manifest.main -cne './extension.js') {
     throw '本地扩展标识、版本或入口与安装包不符。'
 }
-$allowed=@('name','displayName','description','version','publisher','engines','activationEvents','extensionKind','main')
+$allowed=@('name','displayName','description','version','publisher','engines','activationEvents','extensionKind','main','capabilities')
 if(@($manifest.PSObject.Properties.Name | Where-Object {$_ -cnotin $allowed}).Count){throw '本地扩展清单包含未声明字段。'}
 $custom=$PSBoundParameters.ContainsKey('ExtensionsRoot')
 if(!$ExtensionsRoot){$ExtensionsRoot=Join-Path ([Environment]::GetFolderPath('UserProfile')) '.vscode/extensions'}

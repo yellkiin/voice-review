@@ -1,4 +1,32 @@
-# Windows 0.1.0 验收记录
+# Windows 语音批注验收记录
+
+## 0.2.0
+
+| 场景 | 实测结果 |
+|---|---|
+| 旧版症状 | 在真实 Word 中先放置插入点，选中第二个重复词后立即按开始。0.1.0 只刷新摘录，没有开始录音。 |
+| 已打开的文档，无需先选中文字 | Word 仅有插入点时能读到文档路径，另一窗口打开同名文档后仍能识别原窗口。Excel 选择两块不连续的区域时能识别工作簿。PowerPoint 在选择文字前能识别演示文稿。Visual Studio 2010 的 C++ 编辑器和 MATLAB R2025a 的 `.m` 编辑器都在光标处返回了实际文件路径。五项均使用本机原生程序和独立样本。 |
+| MATLAB 和 Visual Studio 的原文定位 | 在 MATLAB R2025a 的 `.m` 文件和 Visual Studio 2010 的 C++ 文件中分别批注第二个重复词。关闭文件再打开，先选第一个词，执行定位后，MATLAB 选中了第 2 行的 `same`，Visual Studio 选中了第 14 列的 `repeat`。两份文件定位前后的 SHA-256 一致。修改并保存后，两款编辑器均拒绝旧锚点。Visual Studio 在有未保存修改时也保留光标原位。 |
+| 独立与交叠录音 | 新版在同一路径点一次即保存所选原文和声音。一条独立选区持续 36,800 个样本，在其内部可分别开启并结束两次全局录音，区间为 [7,360, 15,040) 和 [21,120, 29,760)。导出回归逐样本比对交叠区间的实际 WAV。 |
+| VS Code 中选中 133 字的 Markdown | 日常用户配置加载 1.1.1 扩展，新开一个合成文档窗口。两行是完全相同的 133 个汉字。用键盘选中第二行，原生选区为第 2 行第 1 至 134 列（右端不含）。通过 Windows UI 自动化点一次侧栏按钮，独立录制 10,560 个样本。另一次全局录制 26,240 个样本，其中选区批注为 [7,040, 18,560)。SQLite 中的两条选区批注均保留了第二行的位置和完整原文。 |
+| 阅读工具栏 | 真实 PDF 窗口配合悬浮栏和默认麦克风完成单条录音及全局内的选区录音。独立条目为 6,720 个样本。另一场全局录下 32,640 个样本，局部区间为 [6,720, 24,960)。窗口回归另检验收起、移动后保持收起、展开及点击时保持文档焦点。 |
+| PDF 图文 | 文本重复、拖选至行末留白、旋转、缩放、切页、重开与替换版本均有回归。带图像流的合成扫描页经框选可保存 7,040 个录音样本，重开可定位原矩形，导出的 Markdown 和 Word 都包含扫描页号及区域坐标。 |
+| Office 原文高亮 | 在真实 Word、Excel、PowerPoint 中选择第二处相同内容，核对单独的屏幕坐标，点击定位返回原处。高亮期间三份 Office 样本文档均保持已保存状态。 |
+
+音频采样率为 16 kHz。所有桌面录音使用临时测试项目，分发内容仅含软件、文档和两张界面截图。
+
+在装有 Word、桌面版 VS Code 和可用麦克风的 Windows 电脑上，从仓库根目录运行以下 PowerShell 命令可复测单击和交叠录音。`-SingleClick` 使用临时 Word 文档，`-VSCode` 在当前 VS Code 配置中新开专有 Markdown 窗口。每次都会检查实际选区和录音区间。
+
+```powershell
+.\scripts\build.ps1
+.\scripts\install-editor.ps1 -Editor VSCode -SourceRoot .
+$env:Path = (Resolve-Path .deps/bin).Path + ';' + (Resolve-Path .deps/Tools/mingw1310_64/bin).Path + ';' + $env:Path
+$env:QT_PLUGIN_PATH = (Resolve-Path .deps/plugins).Path
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\hosts\app-live.ps1 -Application .\build\qt-release\VoiceReview.exe -SingleClick
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\hosts\app-live.ps1 -Application .\build\qt-release\VoiceReview.exe -VSCode -Probe .\build\qt-release\host_probe.exe
+```
+
+## 0.1.0
 
 2026-11-23 · Windows 11 x64
 

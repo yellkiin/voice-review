@@ -35,17 +35,23 @@ def measure(app, qt, output, seconds):
     environment["PATH"] = os.pathsep.join((str(qt / "bin"), str(qt / "Tools/mingw1310_64/bin"), environment["PATH"]))
     environment["QT_PLUGIN_PATH"] = str(qt / "plugins")
     with tempfile.TemporaryDirectory(prefix="voice-idle-") as tmp:
-        portable=(app.parent / "platforms").exists()
+        portable=(app.parent / "qt.conf").is_file() and (app.parent / "plugins/platforms/qwindows.dll").is_file()
         if portable:
             deployment=Path(tmp)/"package"
             shutil.copytree(app.parent,deployment)
             copied=deployment/app.name
-            environment["PATH"]=os.environ["PATH"]
-            environment["QT_PLUGIN_PATH"]=str(deployment)
+            system=Path(os.environ["SystemRoot"])
+            environment["PATH"]=os.pathsep.join((str(system/"System32"),str(system)))
+            environment.pop("QT_PLUGIN_PATH",None)
+            environment.pop("QT_QPA_PLATFORM_PLUGIN_PATH",None)
         else:
             copied = Path(tmp) / app.name
             shutil.copy2(app, copied)
-        proc = subprocess.Popen([str(copied), "--project", str(Path(tmp) / "test-project")], env=environment)
+        startup = subprocess.STARTUPINFO()
+        startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        startup.wShowWindow = 4  # SW_SHOWNOACTIVATE
+        proc = subprocess.Popen([str(copied), "--project", str(Path(tmp) / "test-project")],
+                                env=environment, startupinfo=startup)
         try:
             time.sleep(5)
             root = psutil.Process(proc.pid)
@@ -77,6 +83,7 @@ def measure(app, qt, output, seconds):
                 "cpu_seconds":used,"machine_cpu_percent":100*used/elapsed/psutil.cpu_count(),
                 "private_mib_max":max(r["private_bytes"] for r in rows)/2**20,
                 "private_mib_median":statistics.median(r["private_bytes"] for r in rows)/2**20,
+                "pdf_runtime_loaded":any(Path(m.path).name.lower()=="pdfium.dll" for m in root.memory_maps()),
                 "peak_process_count":max(r["processes"] for r in rows), "samples":rows,
             }
             output.parent.mkdir(parents=True,exist_ok=True)

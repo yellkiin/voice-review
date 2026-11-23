@@ -9,10 +9,11 @@
 #include <QJsonDocument>
 #include <QProcess>
 #include <QTemporaryDir>
-#include <QSet>
+#include <QHash>
 #include <QThreadPool>
 #include <QPointer>
 #include <QWidget>
+#include <algorithm>
 #include <stdexcept>
 namespace {
 std::filesystem::path path(const QString& file) {
@@ -139,10 +140,10 @@ void ServiceJobs::exportNotes(QList<Note> notes, QString target, QString format,
         "Export",
         [=](const QString& dir) {
             QJsonArray items;
-            QSet<QString> full;
+            QHash<QString, QList<QPair<qint64, qint64>>> full;
             for (const auto& n : notes)
                 if (n.kind == "full")
-                    full.insert(n.recording);
+                    full[n.recording].append({n.start, n.end});
             for (const auto& n : notes) {
                 QJsonObject entry{{"id", n.id},
                                   {"recording_id", n.recording},
@@ -158,7 +159,12 @@ void ServiceJobs::exportNotes(QList<Note> notes, QString target, QString format,
                                   {"correction", n.correction.isNull() ? QJsonValue(QJsonValue::Null)
                                                                        : QJsonValue(n.correction)},
                                   {"state", n.interrupted ? QStringLiteral("录音中断") : n.anchorState}};
-                if (n.kind == "full" || clipFiles || !full.contains(n.recording)) {
+                const auto spans = full.constFind(n.recording);
+                const bool covered = spans != full.cend() &&
+                                     std::any_of(spans->begin(), spans->end(), [&](const auto& span) {
+                                         return span.first <= n.start && span.second >= n.end;
+                                     });
+                if (n.kind == "full" || clipFiles || !covered) {
                     auto volumes = makeVolumes(n, root, dir, 16000LL * 60 * 60 * 24);
                     if (volumes.size() == 1)
                         entry["wave"] = volumes[0].toObject().value("wave");

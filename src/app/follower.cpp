@@ -37,11 +37,10 @@ Follower::~Follower() {
 void Follower::attach(HWND w) {
     tracked = w;
     target_ = w;
-    overlayExpanded_ = false;
     align();
 }
 void Follower::fold() {
-    overlayExpanded_ = false;
+    layout_ = Layout::Toolbar;
     align();
 }
 void Follower::dispatch(UINT event, HWND w) {
@@ -68,32 +67,41 @@ void Follower::dispatch(UINT event, HWND w) {
         align();
 }
 void Follower::align(bool expand) {
-    if (!target_ || !IsWindow(target_) || IsIconic(target_))
+    if (target_ && (!IsWindow(target_) || IsIconic(target_)))
         return;
-    RECT host{}, panel{};
-    if (FAILED(DwmGetWindowAttribute(target_, DWMWA_EXTENDED_FRAME_BOUNDS, &host, sizeof(host))))
+    if (expand)
+        layout_ = Layout::Sidebar;
+    RECT panel{};
+    GetWindowRect(panel_, &panel);
+    RECT host = panel;
+    if (target_ &&
+        FAILED(DwmGetWindowAttribute(target_, DWMWA_EXTENDED_FRAME_BOUNDS, &host, sizeof(host))))
         GetWindowRect(target_, &host);
     MONITORINFO screen{sizeof(screen)};
-    GetMonitorInfoW(MonitorFromWindow(target_, MONITOR_DEFAULTTONEAREST), &screen);
-    GetWindowRect(panel_, &panel);
-    const auto dpi = GetDpiForWindow(target_);
+    auto anchor = target_ ? target_ : panel_;
+    GetMonitorInfoW(MonitorFromWindow(anchor, MONITOR_DEFAULTTONEAREST), &screen);
+    const auto dpi = GetDpiForWindow(anchor);
     auto scale = [dpi](int v) { return MulDiv(v, dpi ? dpi : 96, 96); };
     const int gap = scale(6), width = scale(336);
     const auto bounds = screen.rcWork;
     bool right = host.right + gap + width <= bounds.right, left = host.left - gap - width >= bounds.left;
-    if (expand)
-        overlayExpanded_ = true;
-    if (right || left)
-        overlayExpanded_ = false;
-    bool compact = !right && !left && !overlayExpanded_;
-    int actualWidth = compact ? scale(40) : width;
-    int x = right ? host.right + gap
-                  : (left ? host.left - gap - width : std::min(host.right, bounds.right) - actualWidth);
+    bool compact =
+        layout_ == Layout::Toolbar || (layout_ == Layout::Automatic && target_ && !right && !left);
+    int actualWidth = compact ? scale(274) : width;
+    int x = !target_ ? panel.left
+                     : (compact ? host.right - actualWidth - gap
+                                : (right ? host.right + gap
+                                         : (left ? host.left - gap - width : host.right - actualWidth)));
+    x = std::clamp(x, int(bounds.left), std::max(int(bounds.left), int(bounds.right) - actualWidth));
     int y =
         std::clamp<int>(host.top, bounds.top, std::max<LONG>(bounds.top, bounds.bottom - scale(120)));
-    int height = compact ? scale(120)
-                         : std::min<int>({scale(680), int(bounds.bottom - y),
-                                          std::max<int>(scale(380), host.bottom - host.top)});
+    if (compact && target_)
+        y = std::min<int>(y + gap, bounds.bottom - scale(72));
+    int height =
+        compact
+            ? scale(72)
+            : std::min<int>({scale(680), int(bounds.bottom - y),
+                             target_ ? std::max<int>(scale(380), host.bottom - host.top) : scale(640)});
     if (compact_)
         compact_(compact);
     if (panel.left != x || panel.top != y || panel.right - panel.left != actualWidth ||

@@ -136,6 +136,10 @@ Selection exchange(const wstring& name, DWORD process, bool direct, const wstrin
     reply.resize(nl);
     if (!reply.empty() && reply.back() == '\r')
         reply.pop_back();
+    if (reply == "error" && command == L"capture" && !direct)
+        fail("请在 VS Code 编辑区中选中一段本地文件文字");
+    if (reply == "error" && command == L"document")
+        fail("请在编辑器中打开已保存的本地文件");
     std::vector<std::string> fields;
     size_t offset = 0;
     for (;;) {
@@ -180,7 +184,7 @@ Selection codeRequest(HWND h, const wstring& command, const wstring& token) {
         fail("Local profile unavailable");
     fs::path dir = fs::path(local) / L"VoiceReview" / L"CodeBridge";
     if (!fs::exists(dir))
-        fail("Enable the local VS Code selection extension");
+        fail("VS Code bridge unavailable");
     Com<IUIAutomation> api;
     auto root = automationRoot(h, api);
     for (const auto& file : fs::directory_iterator(dir)) {
@@ -188,12 +192,13 @@ Selection codeRequest(HWND h, const wstring& command, const wstring& token) {
         if (epoch.size() != 32 ||
             !std::all_of(epoch.begin(), epoch.end(), [](wchar_t c) { return iswxdigit(c) != 0; }))
             continue;
-        if (command != L"capture" && !token.starts_with(L"vsc." + epoch + L"."))
+        if (command != L"capture" && command != L"document" && command != L"highlights" && command != L"locate" &&
+            !token.starts_with(L"vsc." + epoch + L"."))
             continue;
         wstring pipeName = L"\\\\.\\pipe\\VoiceReviewCode-" + epoch;
         if (!WaitNamedPipeW(pipeName.c_str(), 1))
             continue;
-        if (!hasMarker(api.get(), root.get(), L"VoiceReview " + epoch))
+        if (!hasMarker(api.get(), root.get(), L"VoiceReview 1.1 " + epoch))
             continue;
         std::ifstream stream(file.path(), std::ios::binary);
         std::array<char, 64> code{};
@@ -202,9 +207,9 @@ Selection codeRequest(HWND h, const wstring& command, const wstring& token) {
         wstring secret(code.begin(), code.end());
         return exchange(L"VoiceReviewCode-" + epoch, pid(h), false, epoch, command, token, secret);
     }
-    fail("The supplied VS Code window has no matching extension status indicator");
+    fail("VS Code bridge unavailable");
 }
-Selection matlab(HWND h) {
+Selection matlab(HWND h, const wchar_t* command = L"capture", const wstring& argument = {}) {
     wchar_t title[1024]{};
     GetWindowTextW(h, title, 1024);
     if (!lower(title).starts_with(L"matlab r"))
@@ -261,5 +266,10 @@ Selection matlab(HWND h) {
     if (!owner)
         fail("No named bridge belongs to this MATLAB desktop");
     auto key = std::to_wstring(owner);
-    return exchange(L"VoiceReviewMatlab-" + key, owner, true, key, L"capture", L"");
+    auto result = exchange(L"VoiceReviewMatlab-" + key, owner, true, key, command, argument);
+    if (!result.token.empty()) {
+        auto stamp = savedFileStamp(result.path);
+        result.token = stamp.empty() ? wstring() : L"src2.m." + stamp + L"." + result.token;
+    }
+    return result;
 }

@@ -25,6 +25,11 @@ function Copy-PackageFile([string]$Source,[string]$Relative) {
 }
 try {
     Copy-PackageFile (Join-Path $BuildDir 'VoiceReview.exe') 'VoiceReview.exe'
+    Copy-PackageFile (Join-Path $BuildDir 'pdfium.dll') 'pdfium.dll'
+    foreach ($file in 'LICENSE','VERSION') {
+        Copy-PackageFile (Join-Path $QtRoot ('pdfium/'+$file)) ('third-party/pdfium/'+$file)
+    }
+    Copy-Item -LiteralPath (Join-Path $QtRoot 'pdfium/licenses') -Destination (Join-Path $portable 'third-party/pdfium/licenses') -Recurse
     foreach ($module in 'Core','Gui','Widgets','Sql') {
         $dll="Qt6$module.dll"
         Copy-PackageFile (Join-Path $QtRoot ('bin/'+$dll)) $dll
@@ -51,7 +56,7 @@ try {
     if ([IO.File]::Exists((Join-Path $root 'LICENSE'))) {
         Copy-PackageFile (Join-Path $root 'LICENSE') 'LICENSE'
     }
-    foreach ($doc in 'docs/user/快速上手.md','docs/host-acceptance.md','docs/performance.md','docs/acceptance.md','docs/images/sidebar.png',
+    foreach ($doc in 'docs/user/快速上手.md','docs/host-acceptance.md','docs/performance.md','docs/acceptance.md','docs/images/sidebar.png','docs/images/reading-toolbar.png',
         'docs/superpowers/specs/2026-11-23-语音批注设计方案.md','docs/superpowers/plans/2026-11-23-语音批注实施计划.md') {
         Copy-PackageFile (Join-Path $root $doc) $doc
     }
@@ -69,6 +74,8 @@ try {
         'Corresponding unmodified Qt Base sources, third-party notices, license texts and build SBOM are included in Qt/.',
         'The Qt binaries and plugins may be replaced with ABI-compatible builds. See Qt/LICENSES for licenses.',
         'Source: https://download.qt.io/archive/qt/6.8/6.8.1/submodules/',
+        'PDFium chromium/8165 is loaded on demand. Its version, license and component notices are in ../third-party/pdfium/.',
+        'PDFium binary distribution: https://github.com/bblanchon/pdfium-binaries/releases/tag/chromium/8165',
         'MinGW-w64 13.1.0 GNU C++ and thread runtime license texts are in gcc/, winpthreads/, mingw-w64/.',
         'On-demand whisper.cpp v1.8.2 and OpenAI Whisper weights carry the MIT licenses in ../src/services/licenses/.',
         'SQLite is included by the Qt SQL driver. Its public domain dedication and source are in the Qt Base source archive.'
@@ -98,6 +105,11 @@ try {
     } finally {
         $env:Path=$saved.Path; $env:QT_PLUGIN_PATH=$saved.Plugins
         $env:QT_QPA_PLATFORM=$saved.Platform; $env:QT_QPA_PLATFORM_PLUGIN_PATH=$saved.PlatformPath
+        $smokePath=[IO.Path]::GetFullPath($smoke)
+        if ([IO.Path]::GetDirectoryName($smokePath) -eq (Join-Path $root '.local') -and
+            [IO.Path]::GetFileName($smokePath) -match '^package-smoke-[a-f0-9]{32}$' -and (Test-Path -LiteralPath $smokePath)) {
+            Remove-Item -LiteralPath $smokePath -Recurse -Force
+        }
     }
     Add-Type -AssemblyName System.IO.Compression
     Add-Type -AssemblyName System.IO.Compression.FileSystem

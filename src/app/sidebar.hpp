@@ -3,6 +3,7 @@
 #include <QTimer>
 #include <QSystemTrayIcon>
 #include <QSettings>
+#include <QPointer>
 #include <optional>
 #include <memory>
 #include "store.hpp"
@@ -17,6 +18,10 @@ class QListWidget;
 class QTextEdit;
 class QToolButton;
 class QMenu;
+class PdfReader;
+namespace voice {
+class HostHighlights;
+}
 class Sidebar : public QWidget {
   public:
     explicit Sidebar(QString project);
@@ -25,6 +30,7 @@ class Sidebar : public QWidget {
 
   protected:
     bool nativeEvent(const QByteArray&, void*, qintptr*) override;
+    bool eventFilter(QObject*, QEvent*) override;
     void closeEvent(QCloseEvent*) override;
 
   private:
@@ -34,10 +40,13 @@ class Sidebar : public QWidget {
     QString document_, recording_, full_, clip_, selected_, opening_;
     QString documentId_;
     bool sourceBound_ = false;
+    bool checkingGlobal_ = false;
     HWND host_{};
     std::unique_ptr<Follower> follower_;
+    std::unique_ptr<voice::HostHighlights> highlights_;
+    QPointer<PdfReader> pdf_;
     std::optional<voice::Selection> frozen_;
-    std::optional<voice::Selection> expected_;
+    bool codeSetupAttempted_ = false, codeSetupRunning_ = false, waitingForCode_ = false;
     quint64 selectionGeneration_ = 0, operation_ = 0;
     bool busyCapture_ = false, captureAgain_ = false, pendingClip_ = false, editingView_ = false,
          working_ = false, trash_ = false, preparingPlayback_ = false;
@@ -45,10 +54,11 @@ class Sidebar : public QWidget {
     QTimer selectionTimer_, clock_, openTimer_, gestureTimer_;
     bool selecting_ = false;
     QPushButton* selectionPopup_{};
-    QWidget *body_, *rail_;
+    QWidget *body_ = nullptr, *rail_ = nullptr;
     QLabel *file_, *selection_, *status_, *time_, *raw_, *quote_;
     QComboBox* docs_;
-    QPushButton *global_, *local_, *play_, *asr_, *railButton_;
+    QPushButton *global_, *local_, *play_, *asr_, *compactGlobal_, *compactClip_;
+    QLabel *compactStatus_, *compactTime_;
     QListWidget* list_;
     QTextEdit* correction_;
     QSystemTrayIcon* tray_;
@@ -56,6 +66,7 @@ class Sidebar : public QWidget {
     QSettings settings_;
     void buildUi();
     void applyTheme();
+    void syncToolbar();
     void updateControls();
     void refresh(const QString& prefer = {});
     void loadDocumentGroups();
@@ -63,9 +74,14 @@ class Sidebar : public QWidget {
     void status(QString);
     void display();
     void bind(HWND);
+    std::function<std::optional<voice::Selection>()> selectionReader(HWND);
+    void syncHighlights();
     void foreground(HWND);
     void requestSelection(bool forClip = false);
     void startGlobal();
+    void beginGlobal(qint64 start);
+    void installCodeBridge();
+    void beginClipAudio();
     void toggleClip();
     void accepted(const voice::Selection&);
     void endClip();

@@ -33,6 +33,23 @@ int main(int argc, char** argv) {
         return 0;
     }
     QTemporaryDir dir;
+    const auto pdfPath = dir.filePath("duplicate.pdf");
+    QFile pdf(pdfPath);
+    check(pdf.open(QIODevice::WriteOnly), "create PDF identity fixture");
+    pdf.write("fixture");
+    pdf.close();
+    const auto pdfToken = "pdf1/" + QString(64, 'a') + "/1/14/20";
+    {
+        Store library(dir.path());
+        auto rec = library.begin(pdfPath, false);
+        auto note = library.addClip(rec, pdfPath, "page 2", "repeat", pdfToken, 0, "PDF");
+        library.finish(note, 16);
+        library.closeRecording(rec, 16);
+    }
+    {
+        Store library(dir.path());
+        check(library.items(pdfPath).value(0).token == pdfToken, "PDF fingerprint lost on restart");
+    }
     QString clipId;
     {
         Store db(dir.path());

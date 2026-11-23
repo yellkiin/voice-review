@@ -75,18 +75,31 @@ start(active);
             message=char(reading.Result);
             fields=strsplit(message,'|','CollapseDelimiters',false);
             reply='error';
-            if numel(fields)==6 && strcmp(fields{1},'1') && strcmp(fields{2},'capture') ...
+            if numel(fields)==6 && strcmp(fields{1},'1') && any(strcmp(fields{2},{'capture','document','locate'})) ...
                     && strcmp(fields{3},session) && ~isempty(regexp(fields{4},'^[0-9a-f]{32}$','once'))
                 doc=matlab.desktop.editor.getActive();
-                if ~isempty(doc) && endsWith(doc.Filename,'.m','IgnoreCase',true) ...
-                        && isfile(doc.Filename) && size(doc.ExtendedSelection,1)==1
-                    range=doc.Selection;
-                    selection=doc.SelectedText;
-                    if ~isempty(selection) && isequal(range,doc.Selection) ...
-                            && isequal(doc,matlab.desktop.editor.getActive())
-                        if numel(selection)>8192, selection=[selection(1:8192) '…']; end
-                        loc=sprintf('%d,%d – %d,%d',range);
-                        values={doc.Filename,'MATLAB',loc,selection,''};
+                if ~isempty(doc) && endsWith(doc.Filename,'.m','IgnoreCase',true) && isfile(doc.Filename)
+                    values={};
+                    if strcmp(fields{2},'document')
+                        values={doc.Filename,'MATLAB','','',''};
+                    elseif strcmp(fields{2},'locate')
+                        target=regexp(fields{5},'^([0-9a-f]+)~([0-9a-f]{64})\.(\d+)\.(\d+)\.(\d+)\.(\d+)$','tokens','once');
+                        if ~isempty(target) && ~doc.Modified
+                            filename=native2unicode(uint8(sscanf(target{1},'%2x').'),'UTF-8');
+                            if strcmpi(filename,doc.Filename) && strcmp(target{2},sourceDigest(doc))
+                                range=str2double(target(3:6));
+                                doc.makeActive();
+                                doc.Selection=range;
+                                if isequal(range,doc.Selection), values=selectedValues(doc,range,target{2}); end
+                            end
+                        end
+                    elseif size(doc.ExtendedSelection,1)==1
+                        range=doc.Selection;
+                        digest='';
+                        if ~doc.Modified && ~isempty(doc.SelectedText), digest=sourceDigest(doc); end
+                        values=selectedValues(doc,range,digest);
+                    end
+                    if ~isempty(values) && isequal(doc,matlab.desktop.editor.getActive())
                         data=cellfun(@hexText,values,'UniformOutput',false);
                         reply=strjoin([{'1',fields{4}},data],'|');
                     end
@@ -100,6 +113,21 @@ start(active);
         end
         openPipe();
     end
+end
+function values=selectedValues(doc,range,digest)
+values={};
+selection=doc.SelectedText;
+if isempty(selection) || ~isequal(range,doc.Selection), return; end
+if numel(selection)>8192, selection=[selection(1:8192) '…']; end
+token='';
+if ~isempty(digest), token=[digest sprintf('.%d.%d.%d.%d',range)]; end
+values={doc.Filename,'MATLAB',sprintf('%d,%d – %d,%d',range),selection,token};
+end
+function value=sourceDigest(doc)
+hash=System.Security.Cryptography.SHA256.Create();
+cleanup=onCleanup(@()hash.Dispose());
+bytes=unicode2native(doc.Text,'UTF-8');
+value=lower(reshape(dec2hex(uint8(hash.ComputeHash(uint8(bytes))),2).',1,[]));
 end
 function result=hexText(value)
 if isempty(value), result='';return;end

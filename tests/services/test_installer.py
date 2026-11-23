@@ -12,6 +12,24 @@ import zipfile
 from test_review_tools import PS, ROOT
 
 
+def one_page_pdf():
+    document = bytearray(b'%PDF-1.4\n')
+    offsets = []
+    for number, obj in enumerate([
+        b'<< /Type /Catalog /Pages 2 0 R >>',
+        b'<< /Type /Pages /Count 1 /Kids [3 0 R] >>',
+        b'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << >> >>',
+    ], 1):
+        offsets.append(len(document))
+        document.extend(f'{number} 0 obj\n'.encode()+obj+b'\nendobj\n')
+    xref = len(document)
+    document.extend(b'xref\n0 4\n0000000000 65535 f \n')
+    for offset in offsets:
+        document.extend(f'{offset:010d} 00000 n \n'.encode())
+    document.extend(f'trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n'.encode())
+    return document
+
+
 class InstallerTest(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix='voice-install-')
@@ -93,7 +111,8 @@ class InstallerTest(unittest.TestCase):
                     self.assertNotIn('..',Path(entry.filename).parts)
                 bundle.extractall(self.base/'解压')
             pkg=self.base/'解压'/archive.stem
-            for document in ['README.md','docs/user/快速上手.md','docs/acceptance.md','docs/images/sidebar.png']:
+            for document in ['README.md','docs/user/快速上手.md','docs/acceptance.md','docs/images/sidebar.png',
+                             'docs/images/reading-toolbar.png']:
                 self.assertEqual((pkg/document).read_bytes(),(ROOT/document).read_bytes())
         else:
             pkg=Path(os.environ['VOICE_REVIEW_TEST_PORTABLE'])
@@ -110,8 +129,10 @@ class InstallerTest(unittest.TestCase):
         startup=subprocess.STARTUPINFO()
         startup.dwFlags|=subprocess.STARTF_USESHOWWINDOW
         startup.wShowWindow=0
+        pdf=self.base/'带空格的 PDF 样本.pdf'
+        pdf.write_bytes(one_page_pdf())
         for executable_dir, database in [(pkg,self.base/'便携库'),(version,data)]:
-            result=subprocess.run([str(executable_dir/'VoiceReview.exe'),'--smoke','--project',str(database)],
+            result=subprocess.run([str(executable_dir/'VoiceReview.exe'),'--smoke','--project',str(database),str(pdf)],
                                   cwd=executable_dir,env=env,startupinfo=startup,timeout=30)
             self.assertEqual(result.returncode,0)
             self.assertTrue((database/'review.sqlite3').is_file())

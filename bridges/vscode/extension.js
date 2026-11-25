@@ -66,7 +66,8 @@ function activate(context) {
   const dir = path.join(process.env.LOCALAPPDATA,'VoiceReview','CodeBridge');
   fs.mkdirSync(dir,{recursive:true});
   const secretFile = path.join(dir,epoch);
-  fs.writeFileSync(secretFile,secret,{flag:'wx',mode:0o600});
+  // Old desktop clients read only the first 64 bytes. New clients also check the bridge revision.
+  fs.writeFileSync(secretFile,secret+'\n2',{flag:'wx',mode:0o600});
   const marker = vscode.window.createStatusBarItem('voiceReviewWindow', vscode.StatusBarAlignment.Left, 1);
   marker.name = '语音批注';
   marker.text = '$(mic)';
@@ -113,7 +114,6 @@ function activate(context) {
       if (doc.uri.fsPath.toLowerCase() !== file.toLowerCase()) throw Error('different file');
       token=target;
       a=resolve(doc,token,()=>snapshot(doc));
-      if(a?.editor && !sameView(a,editor,vscode.window.visibleTextEditors)) throw Error('different editor');
       command='candidate';
     } else {
       a=anchors.get(token);
@@ -138,10 +138,10 @@ function activate(context) {
         });
         const timer=setTimeout(() => {subscription.dispose();reject(Error('no receipt'));},850);
         editor.selection = sel;
-        editor.revealRange(sel,vscode.TextEditorRevealType.InCenterIfOutsideViewport);
       });
     }
     if (!same()) throw Error('selection changed');
+    editor.revealRange(sel,vscode.TextEditorRevealType.InCenterIfOutsideViewport);
     return ['','VS Code','candidate','',token];
   }
   const server = net.createServer(socket => {

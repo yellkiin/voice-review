@@ -374,14 +374,82 @@ class ViewEvents {
     PaintLayer& layer_;
     WordMotion& motion_;
     HWND host_{};
+    HWND wheelWindow_{};
     bool word_{};
+    bool listening_{}, dragging_{};
     std::vector<HWINEVENTHOOK> hooks_;
+    // PowerPoint can pan its canvas without publishing a scrollbar WinEvent. Raw
+    // mouse input gives this worker a wakeup without changing the host's input.
+    // Register only for the foreground Excel/PPT window with saved annotations.
+    static LRESULT CALLBACK wheelMessage(HWND window, UINT message, WPARAM w, LPARAM l) {
+        auto* self = active_;
+        if (message == WM_INPUT && self && self->host_ == GetForegroundWindow()) {
+            RAWINPUT input{};
+            UINT size = sizeof(input);
+            if (GetRawInputData(reinterpret_cast<HRAWINPUT>(l), RID_INPUT, &input, &size,
+                                sizeof(RAWINPUTHEADER)) == sizeof(input) &&
+                input.header.dwType == RIM_TYPEMOUSE) {
+                const auto buttons = input.data.mouse.usButtonFlags;
+                if (buttons & RI_MOUSE_LEFT_BUTTON_DOWN)
+                    self->dragging_ = true;
+                if (buttons & RI_MOUSE_LEFT_BUTTON_UP)
+                    self->dragging_ = false;
+                if ((buttons & (RI_MOUSE_WHEEL | RI_MOUSE_HWHEEL | RI_MOUSE_LEFT_BUTTON_DOWN |
+                                RI_MOUSE_LEFT_BUTTON_UP)) ||
+                    (self->dragging_ && (input.data.mouse.lLastX || input.data.mouse.lLastY))) {
+                    POINT point{};
+                    if (GetCursorPos(&point) &&
+                        GetAncestor(WindowFromPoint(point), GA_ROOT) == self->host_)
+                        ++self->serial;
+                }
+            }
+        }
+        return DefWindowProcW(window, message, w, l);
+    }
+    void listen(bool enabled) {
+        if (!enabled)
+            dragging_ = false;
+        if (enabled == listening_)
+            return;
+        // Raw input has one registration per usage per process. Keep an existing
+        // registration owned by another window (for example a native Qt control).
+        UINT count = 0;
+        if (GetRegisteredRawInputDevices(nullptr, &count, sizeof(RAWINPUTDEVICE)) == UINT(-1))
+            return;
+        std::vector<RAWINPUTDEVICE> devices(count);
+        if (count &&
+            GetRegisteredRawInputDevices(devices.data(), &count, sizeof(RAWINPUTDEVICE)) == UINT(-1))
+            return;
+        for (const auto& d : devices) {
+            if (d.usUsagePage == 1 && d.usUsage == 2 &&
+                (!wheelWindow_ || d.hwndTarget != wheelWindow_)) {
+                listening_ = false;
+                return;
+            }
+        }
+        if (enabled && !wheelWindow_) {
+            WNDCLASSW cls{};
+            cls.lpszClassName = L"VoiceReview.OfficeWheel";
+            cls.hInstance = GetModuleHandleW(nullptr);
+            cls.lpfnWndProc = wheelMessage;
+            RegisterClassW(&cls);
+            wheelWindow_ = CreateWindowExW(0, cls.lpszClassName, L"", 0, 0, 0, 0, 0, HWND_MESSAGE,
+                                           nullptr, cls.hInstance, nullptr);
+            if (!wheelWindow_)
+                return;
+        }
+        RAWINPUTDEVICE mouse{1, 2, enabled ? DWORD(RIDEV_INPUTSINK) : DWORD(RIDEV_REMOVE),
+                             enabled ? wheelWindow_ : nullptr};
+        if (RegisterRawInputDevices(&mouse, 1, sizeof(mouse)))
+            listening_ = enabled;
+    }
     static void CALLBACK notify(HWINEVENTHOOK, DWORD event, HWND w, LONG object, LONG, DWORD, DWORD) {
         auto* self = active_;
         if (!self || !w)
             return;
         if (event == EVENT_SYSTEM_FOREGROUND) {
-            if (self->word_ && w != self->host_) {
+            self->listen(!self->word_ && w == self->host_);
+            if (w != self->host_) {
                 self->motion_.clear();
                 self->layer_.draw(nullptr, {});
             }
@@ -391,15 +459,12 @@ class ViewEvents {
         if (GetAncestor(w, GA_ROOT) != self->host_)
             return;
         const bool scroll = object == OBJID_VSCROLL || object == OBJID_HSCROLL;
-        const bool wordContent =
-            self->word_ && (object == OBJID_CLIENT || object == OBJID_CARET || object == OBJID_WINDOW);
-        if (event == EVENT_OBJECT_LOCATIONCHANGE && w != self->host_ && !scroll && !wordContent)
+        const bool content = object == OBJID_CLIENT || object == OBJID_CARET || object == OBJID_WINDOW;
+        if (event == EVENT_OBJECT_LOCATIONCHANGE && w != self->host_ && !scroll && !content)
             return;
-        if (event == EVENT_OBJECT_VALUECHANGE && !scroll && !wordContent)
+        if (event == EVENT_OBJECT_VALUECHANGE && !scroll && !content && self->word_)
             return;
-        if (!self->word_)
-            self->layer_.draw(nullptr, {});
-        else if (event == EVENT_SYSTEM_SCROLLINGSTART) {
+        if (self->word_ && event == EVENT_SYSTEM_SCROLLINGSTART) {
             ++self->scrolls;
             self->motion_.begin(self->host_, self->layer_.window());
         }
@@ -413,6 +478,8 @@ class ViewEvents {
     }
     ~ViewEvents() {
         attach(nullptr);
+        if (wheelWindow_)
+            DestroyWindow(wheelWindow_);
         active_ = nullptr;
     }
     void attach(HWND target, bool word = false) {
@@ -421,18 +488,18 @@ class ViewEvents {
         for (auto hook : hooks_)
             UnhookWinEvent(hook);
         hooks_.clear();
+        listen(false);
         host_ = target;
         word_ = word;
         if (!target)
             return;
         DWORD pid{};
         GetWindowThreadProcessId(target, &pid);
-        if (word) {
-            auto focus = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr,
-                                         notify, 0, 0, WINEVENT_OUTOFCONTEXT);
-            if (focus)
-                hooks_.push_back(focus);
-        }
+        auto focus = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr, notify,
+                                     0, 0, WINEVENT_OUTOFCONTEXT);
+        if (focus)
+            hooks_.push_back(focus);
+        listen(!word && target == GetForegroundWindow());
         constexpr DWORD contentScrolled = 0x8015;
         for (DWORD event :
              {DWORD(EVENT_SYSTEM_MOVESIZESTART), DWORD(EVENT_SYSTEM_MOVESIZEEND),
@@ -523,8 +590,10 @@ struct HostHighlights::Worker {
                     // events arrive. Continue sampling through Word's smooth scroll.
                     activeUntil = activity + 380ms;
                     next = std::min(next, std::max(activity, lastProbe + 8ms));
-                } else
-                    next = activity + 65ms;
+                } else {
+                    activeUntil = activity + 180ms;
+                    next = std::min(next, std::max(activity, lastProbe + 12ms));
+                }
             }
             if (event != WAIT_OBJECT_0 && Clock::now() < next)
                 continue;
@@ -616,9 +685,15 @@ struct HostHighlights::Worker {
                         activeUntil = Clock::now() + 380ms;
                     if (motion.scrolling() && Clock::now() < activeUntil)
                         next = lastProbe + 6ms;
-                } else if (generation != viewEvents.serial) {
-                    boxes.clear();
-                    next = Clock::now() + 65ms;
+                } else {
+                    if (generation != viewEvents.serial)
+                        activeUntil = Clock::now() + 180ms;
+                    // Office can pump foreground changes inside a COM call. Discard
+                    // the old view's result if the user switched windows meanwhile.
+                    if (active != GetForegroundWindow())
+                        boxes.clear();
+                    if (Clock::now() < activeUntil)
+                        next = lastProbe + 16ms;
                 }
             }
             {

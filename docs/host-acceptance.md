@@ -21,6 +21,10 @@ Word 另有一轮同大小、同修改时间测试。夹具原地改写 DOCX 的
 
 VS Code 1.145.2 使用临时配置安装 1.1.1 版扩展，逐一验证 `.py`、`.cpp`、`.h`、`.md`、`.c`、`.cc`、`.cxx`、`.hpp`、`.txt` 和 `.m`。每种格式均完成重复文本捕获、创建和清除标记、前方插入、原位替换、保存后重开和显式定位。Markdown 还在未保存时切到另一标签再切回，原选区的标记和定位均保留。
 
+0.3.1 随包的 VS Code 适配版本为 1.1.2。滚离选区后点定位会主动将原句带回视口。同一文件在两个分栏中可分别滚动，每个分栏都会绘制这份文件的批注。安装后如编辑器仍运行旧扩展，在命令面板执行「开发人员：重新加载窗口」。
+
+Visual Studio 2010 的长 C++ 文件使用原生选择区。测试先定位第一行的第二处重复词，再把编辑器视口从第 1 行移到第 180 行、反向移到第 90 行，定位后能回到原句。矩形块选与连续文本有不同的行列含义。侧栏会提示改选连续文字，使录音对应的摘录与实际选区一致。
+
 Word 通过窗口读取屏上字符区间，Excel 对每个可见分窗计算工作表矩形，并用像素位置核对单元格，PowerPoint 将当前幻灯片的形状或文字边界映射为屏幕位置。阅读时的标记由批注软件绘制。[Word 窗口坐标](https://learn.microsoft.com/en-us/office/vba/api/word.window.getpoint) · [Excel 分窗坐标](https://learn.microsoft.com/en-us/office/vba/api/excel.pane.pointstoscreenpixelsx) · [PowerPoint 窗口坐标](https://learn.microsoft.com/en-us/office/vba/api/powerpoint.documentwindow.pointstoscreenpixelsx)
 
 可用以下命令在当前 Windows 桌面复测。测试在临时目录创建文档，读取视图坐标，并用独立进程检查透明图层、鼠标命中、原文编辑和重开。Office 有其他已运行的实例时，脚本会提示该项正被占用。

@@ -458,6 +458,8 @@ wstring sourceFile(const Value& document) {
 Selection visualStudio(HWND h) {
     auto document = visualStudioDocument(h);
     auto sel = prop(document, L"Selection");
+    if (num(sel, L"Mode") != 0)
+        fail("请在 Visual Studio 中选择一段连续的文字");
     auto quote = str(sel, L"Text");
     if (quote.empty())
         fail("Select source text in Visual Studio");

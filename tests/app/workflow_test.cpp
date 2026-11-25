@@ -3,6 +3,7 @@
 #include "store.hpp"
 #include <QApplication>
 #include <QDir>
+#include <QDirIterator>
 #include <QEventLoop>
 #include <QFile>
 #include <QProcess>
@@ -55,6 +56,51 @@ void checkWave(const QString& path, int first, int end, int seed) {
     for (int i = first; i < end; ++i)
         check(qFromLittleEndian<qint16>(wav.constData() + 44 + 2 * (i - first)) == sample(i, seed),
               "Changed exported PCM");
+}
+void cancelDuringExport(ServiceJobs& jobs, const QString& directory, Note clip) {
+    QDir parent(directory);
+    check(parent.mkpath(".review.partial-other"), "Cannot create another export fixture");
+    const auto keep = parent.filePath(".review.partial-other/keep.txt");
+    QFile other(keep);
+    check(other.open(QIODevice::WriteOnly) && other.write("keep") == 4, "Cannot create sibling marker");
+    other.close();
+    // Long enough to interrupt the real report writer after at least one WAV is already present.
+    QList<Note> notes;
+    clip.end = clip.start + 16;
+    for (int i = 0; i < 320; ++i) {
+        clip.id = QString::number(i);
+        notes.append(clip);
+    }
+    bool copied = false, success = true;
+    QString result;
+    QEventLoop loop;
+    QTimer poll, timeout;
+    timeout.setSingleShot(true);
+    QObject::connect(&timeout, &QTimer::timeout, &loop, [&] { jobs.cancel(); });
+    QObject::connect(&poll, &QTimer::timeout, &loop, [&] {
+        QDirIterator audio(directory, {"*.wav"}, QDir::Files | QDir::Hidden,
+                           QDirIterator::Subdirectories);
+        if (audio.hasNext()) {
+            copied = true;
+            poll.stop();
+            jobs.cancel();
+        }
+    });
+    jobs.exportNotes(notes, parent.filePath("cancelled"), "both", true,
+                     [&](bool ok, const QString& msg) {
+                         success = ok;
+                         result = msg;
+                         loop.quit();
+                     });
+    poll.start(10);
+    timeout.start(60000);
+    loop.exec();
+    check(copied && !success && result.contains("取消"),
+          "Did not interrupt a real in-progress audio export: " + result);
+    check(contents(keep) == "keep" &&
+              parent.entryList(QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden) ==
+                  QStringList{".review.partial-other"},
+          "Cancelled export left a partial report or altered another export");
 }
 } // namespace
 
@@ -170,6 +216,8 @@ int main(int argc, char** argv) {
         checkWave(crossingTarget + "/audio/clip-0002.wav", 0, 6800, 81);
         std::puts(
             "PASS overlapping global and clip ranges: both complete WAV files match source samples");
+        cancelDuringExport(jobs, project.filePath("cancel"), db.items(doc).back());
+        std::puts("PASS cancelling an in-progress report removes only the current export");
         return 0;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "FAIL %s\n", error.what());

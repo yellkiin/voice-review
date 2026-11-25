@@ -202,7 +202,7 @@ Selection codeRequest(HWND h, const wstring& command, const wstring& token) {
             continue;
         std::ifstream stream(file.path(), std::ios::binary);
         std::array<char, 64> code{};
-        if (!stream.read(code.data(), code.size()))
+        if (!stream.read(code.data(), code.size()) || stream.get() != '\n' || stream.get() != '2')
             continue;
         wstring secret(code.begin(), code.end());
         return exchange(L"VoiceReviewCode-" + epoch, pid(h), false, epoch, command, token, secret);

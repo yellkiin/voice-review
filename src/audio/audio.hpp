@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <stop_token>
 #include <string>
 
 namespace voice {
@@ -31,5 +32,5 @@ class Recorder {
 // identity failures throw so callers can retry without truncating their notes.
 std::int64_t readableSamples(const std::filesystem::path& recordingDirectory);
 void renderWave(const std::filesystem::path& recordingDirectory, std::int64_t start, std::int64_t end,
-                const std::filesystem::path& output);
+                const std::filesystem::path& output, std::stop_token cancel = {});
 } // namespace voice

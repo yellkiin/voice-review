@@ -235,7 +235,7 @@ function Verify-Replacement {
     $combo=Wait-Element '已审阅文档' 'ComboBox'
     if(Element '*repeat*' 'ListItem'){throw 'Replacement displayed original notes by default'}
     if((Wait-Element '开始全局录音' 'Button').Current.IsEnabled){throw 'New object accepted recording without binding'}
-    $null=[VoiceReviewFixture]::SetForegroundWindow($script:window)
+    if(![VoiceReviewFixture]::FocusFixture($script:window)){throw 'Cannot focus isolated history sidebar'}
     $combo.SetFocus()
     if([VoiceReviewFixture]::GetForegroundWindow() -ne $script:window){throw 'Fixture sidebar did not receive focus'}
     $expand=$combo.GetCurrentPattern([Windows.Automation.ExpandCollapsePattern]::Pattern)
@@ -324,20 +324,7 @@ try {
         return
     }
     $preexisting=@(Get-Process WINWORD -ErrorAction SilentlyContinue | ForEach-Object {$_.Id})
-    Add-Type -AssemblyName System.IO.Compression
-    Add-Type -AssemblyName System.IO.Compression.FileSystem
-    $archive=[IO.Compression.ZipFile]::Open($file,[IO.Compression.ZipArchiveMode]::Create)
-    try {
-        $parts=@{
-            '[Content_Types].xml'='<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>'
-            '_rels/.rels'='<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="doc" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>'
-            'word/document.xml'='<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>repeat alpha repeat beta</w:t></w:r></w:p><w:sectPr/></w:body></w:document>'
-        }
-        foreach($part in $parts.GetEnumerator()){
-            $writer=[IO.StreamWriter]::new($archive.CreateEntry($part.Key).Open())
-            try{$writer.Write($part.Value)}finally{$writer.Dispose()}
-        }
-    }finally{$archive.Dispose()}
+    & "$PSScriptRoot/write-word-fixture.ps1" -File $file -Text 'repeat alpha repeat beta'
     'Created isolated synthetic DOCX'
     $word=New-Object -ComObject Word.Application
     $word.Visible=$true

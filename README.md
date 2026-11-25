@@ -21,7 +21,7 @@
 
 ![内置教程的目录、搜索和翻页按钮](docs/images/guide.png)
 
-Word 的黄色高亮会在滚动途中更新。用两条批注做的真实 Word 对照中，连续滚动四格时，两条高亮同时可见的时间占比中位数从约 36% 升至 100%。平滑动画中仍可能短暂错开，实测也记录了逐帧位置误差。[Word 滚动性能实测](docs/performance.md)
+Word、Excel 和 PowerPoint 会在滚动途中更新黄色高亮。VS Code 由编辑器在各个分栏绘制标记，PDF 将标记与原页一起绘制。MATLAB 和 Visual Studio 2010 使用编辑器原生选区。各宿主的实测结果与已知边界见[滚动性能](docs/performance.md)和[宿主验收](docs/host-acceptance.md)。
 
 ## 已验证的宿主
 

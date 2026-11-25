@@ -43,6 +43,7 @@ class Sidebar : public QWidget {
     QString documentId_;
     bool sourceBound_ = false;
     bool checkingGlobal_ = false;
+    bool checkingOpen_ = false;
     HWND host_{};
     std::unique_ptr<Follower> follower_;
     std::unique_ptr<voice::HostHighlights> highlights_;
@@ -55,6 +56,10 @@ class Sidebar : public QWidget {
          working_ = false, trash_ = false, preparingPlayback_ = false;
     qint64 start_ = 0, stopAt_ = -1;
     QTimer selectionTimer_, clock_, openTimer_, gestureTimer_;
+    QTimer playbackEnd_;
+    std::stop_source playbackCancel_;
+    bool closeAfterPlayback_ = false;
+    bool showingPlaybackStatus_ = false;
     bool selecting_ = false;
     QPushButton* selectionPopup_{};
     QWidget *body_ = nullptr, *rail_ = nullptr;
@@ -64,6 +69,7 @@ class Sidebar : public QWidget {
     QLabel *compactStatus_, *compactTime_;
     QListWidget* list_;
     QTextEdit* correction_;
+    QAction* copyTranscript_;
     QSystemTrayIcon* tray_;
     QMenu* menu_;
     QSettings settings_;
@@ -79,10 +85,10 @@ class Sidebar : public QWidget {
     void refresh(const QString& prefer = {});
     void loadDocumentGroups();
     bool checkSource();
-    void status(QString);
+    void status(QString, bool playback = false);
     void display();
     void bind(HWND);
-    std::function<std::optional<voice::Selection>()> selectionReader(HWND);
+    std::function<std::optional<voice::Selection>()> selectionReader(HWND, bool identifyDocument);
     void syncHighlights();
     void foreground(HWND);
     void requestSelection(bool forClip = false);
@@ -102,6 +108,7 @@ class Sidebar : public QWidget {
     void exportNotes();
     void transcribe();
     void play();
+    void stopPlayback();
     void changeNote(bool restore);
     void startInput(const QString& id);
     QString registerShortcut(unsigned mods, unsigned key);

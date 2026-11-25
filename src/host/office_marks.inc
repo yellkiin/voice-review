@@ -22,9 +22,9 @@ Value officeView(HWND target, wchar_t kind) {
         return officeWindow(target, L"EXCEL7", L"Excel.Application");
     return officeWindow(target, L"paneClassDC", L"PowerPoint.Application");
 }
-bool sheetMatches(const Value& sheet, const wstring& location) {
+bool sheetMatches(const wstring& name, const wstring& location) {
     auto cut = location.rfind(L'!');
-    return cut != wstring::npos && location.substr(0, cut) == str(sheet, L"Name");
+    return cut != wstring::npos && location.compare(0, cut, name) == 0;
 }
 
 Value wordRange(const Value& doc, long a, long b) {
@@ -128,7 +128,7 @@ RECT screenBox(const Value& window, long x, long y, long width, long height) {
     auto py = [&](long v) { return prop(window, L"PointsToScreenPixelsY", {v}).number(); };
     return {px(x), py(y), px(x + width), py(y + height)};
 }
-void excelBoxes(const Value& win, const Value& sheet, const std::vector<long>& pos,
+void excelBoxes(HWND target, const Value& win, const Value& sheet, const std::vector<long>& pos,
                 std::vector<RECT>& out) {
     auto panes = prop(win, L"Panes");
     int count = num(panes, L"Count");
@@ -137,8 +137,10 @@ void excelBoxes(const Value& win, const Value& sheet, const std::vector<long>& p
         auto visible = prop(pane, L"VisibleRange");
         long row = num(visible, L"Row"), col = num(visible, L"Column");
         long top = std::max(row, pos[0]), left = std::max(col, pos[1]);
-        long bottom = std::min(row + num(prop(visible, L"Rows"), L"Count"), pos[0] + pos[2]);
-        long right = std::min(col + num(prop(visible, L"Columns"), L"Count"), pos[1] + pos[3]);
+        long endRow = row + num(prop(visible, L"Rows"), L"Count");
+        long endColumn = col + num(prop(visible, L"Columns"), L"Count");
+        long bottom = std::min(endRow, pos[0] + pos[2]);
+        long right = std::min(endColumn, pos[1] + pos[3]);
         if (top >= bottom || left >= right)
             continue;
         auto cell = prop(prop(sheet, L"Cells"), L"Item", {top, left});
@@ -147,19 +149,81 @@ void excelBoxes(const Value& win, const Value& sheet, const std::vector<long>& p
                              num(range, L"Height"));
         // VBA's RangeFromPoint maps an actual screen pixel back to the active worksheet.
         // Skip covered cells and panes where the workbook uses a different coordinate origin.
-        auto hit = prop(win, L"RangeFromPoint", {box.left + 1, box.top + 1});
-        if (num(hit, L"Row") == top && num(hit, L"Column") == left)
-            out.push_back(box);
+        auto contains = [&](long x, long y) {
+            try {
+                auto hit = prop(win, L"RangeFromPoint", {x, y});
+                if (hit.vt != VT_DISPATCH || !hit.pdispVal)
+                    return false;
+                auto r = num(hit, L"Row"), c = num(hit, L"Column");
+                return r >= top && r < bottom && c >= left && c < right;
+            } catch (const std::runtime_error&) {
+                return false; // RangeFromPoint may return an overlying chart or control.
+            }
+        };
+        if (IsRectEmpty(&box))
+            continue;
+        // Limit is inclusive. Search towards either viewport edge from a verified pixel.
+        auto lastCellPixel = [](long inside, long limit, auto hit) {
+            if (hit(limit))
+                return limit;
+            while (std::abs(limit - inside) > 1) {
+                auto middle = inside + (limit - inside) / 2;
+                if (hit(middle))
+                    inside = middle;
+                else
+                    limit = middle;
+            }
+            return inside;
+        };
+        long x = std::min(box.left + 1, box.right - 1), y = std::min(box.top + 1, box.bottom - 1);
+        if (!contains(x, y)) {
+            // Smooth scrolling can place the first corner of a tall/wide cell
+            // behind the headers while the rest occupies the whole viewport.
+            RECT frame{}, candidate{};
+            if (!GetWindowRect(target, &frame) || !IntersectRect(&candidate, &frame, &box))
+                continue;
+            bool found = false;
+            for (long py :
+                 {(candidate.top + candidate.bottom) / 2, candidate.bottom - 1, candidate.top}) {
+                for (long px :
+                     {(candidate.left + candidate.right) / 2, candidate.right - 1, candidate.left}) {
+                    if (contains(px, py)) {
+                        x = px;
+                        y = py;
+                        found = true;
+                        break;
+                    }
+                }
+                if (found)
+                    break;
+            }
+            if (!found)
+                continue;
+            box = candidate;
+            box.left = lastCellPixel(x, box.left, [&](long edge) { return contains(edge, y); });
+            box.top = lastCellPixel(y, box.top, [&](long edge) { return contains(x, edge); });
+        }
+        // VisibleRange includes the whole last row/column even when a sliver
+        // is on screen. Clip that edge to the last actual worksheet pixel.
+        if (bottom == endRow)
+            box.bottom =
+                1 + lastCellPixel(y, box.bottom - 1, [&](long edge) { return contains(x, edge); });
+        if (right == endColumn)
+            box.right =
+                1 + lastCellPixel(x, box.right - 1, [&](long edge) { return contains(edge, y); });
+        out.push_back(box);
     }
 }
-void slideBoxes(const Value& win, const Value& slide, const std::vector<long>& pos,
+void slideBoxes(const Value& win, const Value& slide, const std::vector<long>& pos, const RECT& pane,
                 std::vector<RECT>& out) {
-    const auto viewType = num(win, L"ViewType");
-    if ((viewType != 1 && viewType != 9) || num(slide, L"SlideID") != pos[0])
-        return;
+    auto append = [&](const RECT& source) {
+        RECT visible{};
+        if (IntersectRect(&visible, &pane, &source))
+            out.push_back(visible);
+    };
     if (!pos[1]) {
         auto setup = prop(prop(win, L"Presentation"), L"PageSetup");
-        out.push_back(screenBox(win, 0, 0, num(setup, L"SlideWidth"), 3));
+        append(screenBox(win, 0, 0, num(setup, L"SlideWidth"), 3));
         return;
     }
     auto shapes = prop(slide, L"Shapes");
@@ -171,8 +235,8 @@ void slideBoxes(const Value& win, const Value& slide, const std::vector<long>& p
         if (num(shape, L"Rotation") != 0)
             return;
         if (!pos[2]) {
-            out.push_back(screenBox(win, num(shape, L"Left"), num(shape, L"Top"), num(shape, L"Width"),
-                                    num(shape, L"Height")));
+            append(screenBox(win, num(shape, L"Left"), num(shape, L"Top"), num(shape, L"Width"),
+                             num(shape, L"Height")));
         } else {
             auto text = prop(prop(shape, L"TextFrame"), L"TextRange");
             auto selected = prop(text, L"Characters", {pos[2], pos[3]});
@@ -180,8 +244,8 @@ void slideBoxes(const Value& win, const Value& slide, const std::vector<long>& p
             const auto countLines = num(lines, L"Count");
             for (long k = 1; k <= countLines; ++k) {
                 auto line = prop(selected, L"Lines", {k, 1});
-                out.push_back(screenBox(win, num(line, L"BoundLeft"), num(line, L"BoundTop"),
-                                        num(line, L"BoundWidth"), num(line, L"BoundHeight")));
+                append(screenBox(win, num(line, L"BoundLeft"), num(line, L"BoundTop"),
+                                 num(line, L"BoundWidth"), num(line, L"BoundHeight")));
             }
         }
         break;
@@ -215,6 +279,26 @@ std::vector<RECT> savedOfficeRects(HWND target, const wstring& path, const std::
     auto doc = kind == L'w' ? view : kind == L'x' ? prop(view, L"Parent") : prop(win, L"Presentation");
     if (lower(docPath(doc)) != lower(fs::path(path).make_preferred().wstring()) || !num(doc, L"Saved"))
         return result;
+    const wstring sheet = kind == L'x' ? str(view, L"Name") : wstring();
+    const long slide = kind == L'p' ? num(view, L"SlideID") : 0;
+    RECT slidePane{};
+    if (kind == L'p') {
+        const auto viewType = num(win, L"ViewType");
+        if (viewType != 1 && viewType != 9)
+            return {};
+        // PowerPoint still converts coordinates for shapes that have scrolled
+        // behind the ribbon, thumbnail strip or notes pane. Its workspace HWND
+        // and its own pane dividers bound the part of the slide that is visible.
+        HWND workspace = FindWindowExW(target, nullptr, L"MDIClient", nullptr);
+        if (!workspace || !GetClientRect(workspace, &slidePane))
+            return {};
+        MapWindowPoints(workspace, nullptr, reinterpret_cast<POINT*>(&slidePane), 2);
+        if (viewType == 9) {
+            const long outline = num(win, L"SplitHorizontal"), canvas = num(win, L"SplitVertical");
+            slidePane.left += MulDiv(slidePane.right - slidePane.left, outline, 100);
+            slidePane.bottom = slidePane.top + MulDiv(slidePane.bottom - slidePane.top, canvas, 100);
+        }
+    }
     std::optional<WordLineGeometry> word;
     if (kind == L'w')
         word.emplace(win, doc, lines);
@@ -229,15 +313,17 @@ std::vector<RECT> savedOfficeRects(HWND target, const wstring& path, const std::
                 int budget = 128;
                 word->append(pos[0], pos[1], result, budget, cancel);
             } else if (kind == L'x') {
-                if (sheetMatches(view, n.location))
-                    excelBoxes(win, view, pos, result);
-            } else
-                slideBoxes(win, view, pos, result);
+                if (sheetMatches(sheet, n.location))
+                    excelBoxes(target, win, view, pos, result);
+            } else if (slide == pos[0])
+                slideBoxes(win, view, pos, slidePane, result);
         } catch (const std::runtime_error&) { /* An offscreen range has no screen geometry. */
         }
     }
-    if ((word && !word->consistent(result)) || !num(doc, L"Saved") ||
-        savedFileStamp(path, cancel) != stamp)
+    if ((word && !word->consistent(result)) ||
+        (kind == L'x' && sheet != str(prop(win, L"ActiveSheet"), L"Name")) ||
+        (kind == L'p' && slide != num(prop(prop(win, L"View"), L"Slide"), L"SlideID")) ||
+        !num(doc, L"Saved") || savedFileStamp(path, cancel) != stamp)
         result.clear();
     return result;
 }
@@ -270,7 +356,7 @@ bool selectSavedOffice(HWND target, const Selection& original) {
         auto sheets = prop(doc, L"Worksheets");
         for (long i = 1, count = num(sheets, L"Count"); i <= count; ++i) {
             auto sheet = prop(sheets, L"Item", {i});
-            if (!sheetMatches(sheet, original.location))
+            if (!sheetMatches(str(sheet, L"Name"), original.location))
                 continue;
             auto cell = prop(prop(sheet, L"Cells"), L"Item", {pos[0], pos[1]});
             auto range = prop(cell, L"Resize", {pos[2], pos[3]});

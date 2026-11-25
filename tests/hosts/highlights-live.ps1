@@ -33,9 +33,8 @@ try {
             switch($name){
                 Word {
                     $file=Join-Path $dir 'duplicate.docx'
-                    $doc=$app.Documents.Add()
-                    $doc.Content.Text='same       same'
-                    $doc.SaveAs2($file)
+                    & "$PSScriptRoot/write-word-fixture.ps1" -File $file -Text 'same       same'
+                    $doc=$app.Documents.Open($file)
                     $selectFirst={ $doc.Range(0,4).Select() }
                     $selectSecond={ $doc.Range(11,15).Select() }
                     $change={ $doc.Range(0,4).Text='test' }
@@ -49,6 +48,7 @@ try {
                     $sheet.Activate()
                     $sheet.Range('A1').Value2='same'
                     $sheet.Range('C1').Value2='same'
+                    $sheet.Rows.Item(30).RowHeight=300
                     $doc.SaveAs($file)
                     $selectFirst={ $sheet.Range('A1').Select() }
                     $selectSecond={ $sheet.Range('C1').Select() }
@@ -82,6 +82,37 @@ try {
             $a=@($rect1[0].Split(' ')|ForEach-Object {[int]$_})
             $b=@($rect2[0].Split(' ')|ForEach-Object {[int]$_})
             if($a.Length -ne 4 -or $b.Length -ne 4 -or $b[0] -lt $a[2] -or $b[2] -le $b[0] -or $b[3] -le $b[1]){throw "$name duplicate highlighted at wrong position: $a / $b"}
+            if($name -eq 'Excel'){
+                $window=$app.ActiveWindow
+                $sheet.Range('C30').Select()
+                $tall=@(& $Probe $win)
+                # Put the beginning of a 300-point cell near the bottom of the grid.
+                $window.ScrollRow=1
+                $visibleRows=$window.Panes.Item(1).VisibleRange.Rows.Count
+                $window.ScrollRow=[Math]::Max(1,33-$visibleRows)
+                $visible=$window.Panes.Item(1).VisibleRange
+                if($visible.Row+$visible.Rows.Count-1 -ne 30){throw 'Tall cell fixture is not partly visible'}
+                $clipped=@(& $Probe --rects $win $file $tall[3] $tall[2])
+                if(!$clipped.Count){throw 'Visible portion of tall Excel cell lost its marker'}
+                $rect=@($clipped[0].Split(' ')|ForEach-Object {[int]$_})
+                $bottomCell=$window.RangeFromPoint($rect[0]+2,$rect[3]-2)
+                if(!$bottomCell -or $bottomCell.Row -ne 30){throw "Tall Excel cell marker covers controls below the grid: $rect"}
+                $window.ScrollRow=1
+            }
+            if($name -eq 'PowerPoint'){
+                $window=$app.ActiveWindow
+                $previousZoom=$window.View.Zoom
+                $window.View.Zoom=240
+                $window.ScrollIntoView(45,45,100,40,-1)
+                for($step=0;$step -lt 80 -and $window.PointsToScreenPixelsY(80) -gt 125;$step++){
+                    $window.SmallScroll(1,0,0,0)
+                }
+                if($window.View.Slide.SlideID -ne $slide.SlideID -or $window.PointsToScreenPixelsY(80) -gt 125){
+                    throw 'PowerPoint fixture did not pan the note above the canvas'
+                }
+                if(@(& $Probe --rects $win $file $saved[3] $saved[2]).Count){throw 'Offscreen PowerPoint text still has a highlight in the ribbon area'}
+                $window.View.Zoom=$previousZoom
+            }
             if($name -eq 'Excel'){$otherSheet.Activate()}
             if($name -eq 'PowerPoint'){$otherSlide.Select()}
             if($name -ne 'Word' -and @(& $Probe --rects $win $file $saved[3] $saved[2]).Count){throw "$name marker appeared on another sheet or slide"}

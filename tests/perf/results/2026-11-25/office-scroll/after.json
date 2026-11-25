@@ -1,0 +1,274 @@
+[
+  {
+    "host": "Excel",
+    "mode": "wheel",
+    "direction": -1,
+    "travel": [
+      0.0,
+      -207.0
+    ],
+    "samples": 83,
+    "visible_percent": 100,
+    "aligned_percent": 54,
+    "settle_after_motion_ms": 0,
+    "final_error": [
+      0.0,
+      0.5
+    ]
+  },
+  {
+    "host": "Excel",
+    "mode": "wheel",
+    "direction": 1,
+    "travel": [
+      0.0,
+      207.0
+    ],
+    "samples": 79,
+    "visible_percent": 100,
+    "aligned_percent": 60,
+    "settle_after_motion_ms": 0,
+    "final_error": [
+      0.0,
+      0.0
+    ]
+  },
+  {
+    "host": "Excel",
+    "mode": "horizontal",
+    "direction": 1,
+    "travel": [
+      -240.0,
+      0.0
+    ],
+    "samples": 73,
+    "visible_percent": 100,
+    "aligned_percent": 100,
+    "settle_after_motion_ms": 0,
+    "final_error": [
+      0.0,
+      0.0
+    ]
+  },
+  {
+    "host": "Excel",
+    "mode": "horizontal",
+    "direction": -1,
+    "travel": [
+      240.0,
+      0.0
+    ],
+    "samples": 61,
+    "visible_percent": 100,
+    "aligned_percent": 78,
+    "settle_after_motion_ms": 0,
+    "final_error": [
+      0.0,
+      0.0
+    ]
+  },
+  {
+    "host": "PowerPoint",
+    "mode": "wheel",
+    "direction": -1,
+    "travel": [
+      0.0,
+      -90.0
+    ],
+    "samples": 82,
+    "visible_percent": 100,
+    "aligned_percent": 85,
+    "settle_after_motion_ms": 12,
+    "final_error": [
+      0.0,
+      0.0
+    ]
+  },
+  {
+    "host": "PowerPoint",
+    "mode": "wheel",
+    "direction": 1,
+    "travel": [
+      0.0,
+      90.0
+    ],
+    "samples": 81,
+    "visible_percent": 100,
+    "aligned_percent": 85,
+    "settle_after_motion_ms": 13,
+    "final_error": [
+      0.0,
+      0.0
+    ]
+  },
+  {
+    "host": "PowerPoint",
+    "mode": "horizontal",
+    "direction": 1,
+    "travel": [
+      -90.0,
+      0.0
+    ],
+    "samples": 81,
+    "visible_percent": 100,
+    "aligned_percent": 100,
+    "settle_after_motion_ms": 0,
+    "final_error": [
+      0.0,
+      0.0
+    ]
+  },
+  {
+    "host": "PowerPoint",
+    "mode": "horizontal",
+    "direction": -1,
+    "travel": [
+      90.0,
+      0.0
+    ],
+    "samples": 74,
+    "visible_percent": 100,
+    "aligned_percent": 100,
+    "settle_after_motion_ms": 0,
+    "final_error": [
+      0.0,
+      0.0
+    ]
+  },
+  {
+    "host": "Excel",
+    "mode": "wheel",
+    "direction": -1,
+    "travel": [
+      0.0,
+      -207.0
+    ],
+    "samples": 81,
+    "visible_percent": 100,
+    "aligned_percent": 55,
+    "settle_after_motion_ms": 0,
+    "final_error": [
+      0.0,
+      0.5
+    ]
+  },
+  {
+    "host": "Excel",
+    "mode": "wheel",
+    "direction": 1,
+    "travel": [
+      0.0,
+      207.0
+    ],
+    "samples": 81,
+    "visible_percent": 100,
+    "aligned_percent": 55,
+    "settle_after_motion_ms": 0,
+    "final_error": [
+      0.0,
+      0.0
+    ]
+  },
+  {
+    "host": "Excel",
+    "mode": "horizontal",
+    "direction": 1,
+    "travel": [
+      -240.0,
+      0.0
+    ],
+    "samples": 78,
+    "visible_percent": 100,
+    "aligned_percent": 100,
+    "settle_after_motion_ms": 0,
+    "final_error": [
+      0.0,
+      0.0
+    ]
+  },
+  {
+    "host": "Excel",
+    "mode": "horizontal",
+    "direction": -1,
+    "travel": [
+      240.0,
+      0.0
+    ],
+    "samples": 69,
+    "visible_percent": 100,
+    "aligned_percent": 70,
+    "settle_after_motion_ms": 0,
+    "final_error": [
+      0.0,
+      0.0
+    ]
+  },
+  {
+    "host": "PowerPoint",
+    "mode": "wheel",
+    "direction": -1,
+    "travel": [
+      0.0,
+      -90.0
+    ],
+    "samples": 83,
+    "visible_percent": 100,
+    "aligned_percent": 92,
+    "settle_after_motion_ms": 0,
+    "final_error": [
+      0.0,
+      0.0
+    ]
+  },
+  {
+    "host": "PowerPoint",
+    "mode": "wheel",
+    "direction": 1,
+    "travel": [
+      0.0,
+      90.0
+    ],
+    "samples": 81,
+    "visible_percent": 100,
+    "aligned_percent": 92,
+    "settle_after_motion_ms": 0,
+    "final_error": [
+      0.0,
+      0.0
+    ]
+  },
+  {
+    "host": "PowerPoint",
+    "mode": "horizontal",
+    "direction": 1,
+    "travel": [
+      -90.0,
+      0.0
+    ],
+    "samples": 82,
+    "visible_percent": 100,
+    "aligned_percent": 100,
+    "settle_after_motion_ms": 0,
+    "final_error": [
+      0.0,
+      0.0
+    ]
+  },
+  {
+    "host": "PowerPoint",
+    "mode": "horizontal",
+    "direction": -1,
+    "travel": [
+      90.0,
+      0.0
+    ],
+    "samples": 77,
+    "visible_percent": 100,
+    "aligned_percent": 82,
+    "settle_after_motion_ms": 12,
+    "final_error": [
+      0.0,
+      0.0
+    ]
+  }
+]

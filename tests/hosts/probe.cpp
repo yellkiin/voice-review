@@ -11,6 +11,7 @@ static std::string utf8(const std::wstring& value) {
     return result;
 }
 int wmain(int argc, wchar_t** argv) {
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     if (argc < 2)
         return 2;
     if (argc == 6 && std::wstring(argv[1]) == L"--locate-source") {
@@ -25,7 +26,6 @@ int wmain(int argc, wchar_t** argv) {
         auto window = reinterpret_cast<HWND>(std::stoull(argv[2]));
         voice::Selection note{argv[3], {}, argv[5], {}, argv[4]};
         if (std::wstring(argv[1]) == L"--paint") {
-            SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             auto boxes = voice::officeHighlightRects(window, argv[3], {note});
             if (boxes.empty()) {
                 std::cerr << "No Office geometry\n";

@@ -88,6 +88,20 @@ fs::path chunkPath(const fs::path& dir, std::int64_t start) {
     s << std::hex << std::setfill(L'0') << std::setw(16) << start << L".flac";
     return dir / s.str();
 }
+int64_t startingChunk(const fs::path& dir, int64_t sample) {
+    if (!sample)
+        return 0;
+    // Explicit recording marks can seal a short chunk, so offsets are not regular multiples.
+    const auto limit = chunkPath(dir, sample).filename().wstring();
+    auto nearest = chunkPath(dir, 0).filename().wstring();
+    for (const auto& file : fs::directory_iterator(dir)) {
+        const auto name = file.path().filename().wstring();
+        if (name.size() == 21 && name.ends_with(L".flac") && name > nearest && name <= limit &&
+            name.find_first_not_of(L"0123456789abcdef") == 16)
+            nearest = name;
+    }
+    return std::stoll(nearest.substr(0, 16), nullptr, 16);
+}
 class AtomicFile {
   public:
     explicit AtomicFile(const fs::path& target)
@@ -315,7 +329,8 @@ int64_t readableSamples(const fs::path& dir) {
         throw;
     }
 }
-void renderWave(const fs::path& dir, int64_t first, int64_t end, const fs::path& output) {
+void renderWave(const fs::path& dir, int64_t first, int64_t end, const fs::path& output,
+                std::stop_token cancel) {
     if (first < 0 || end <= first || end - first > (std::numeric_limits<uint32_t>::max() - 36) / 2)
         throw std::runtime_error("Invalid WAV range or WAV volume exceeds 4 GB");
     if (output.extension() != L".wav" && output.extension() != L".WAV" &&
@@ -342,7 +357,9 @@ void renderWave(const fs::path& dir, int64_t first, int64_t end, const fs::path&
     std::memcpy(header.data() + 36, "data", 4);
     put(40, byteCount, 4);
     destination.write(header.data(), header.size());
-    for (int64_t pos = 0; pos < end;) {
+    for (int64_t pos = startingChunk(dir, first); pos < end;) {
+        if (cancel.stop_requested())
+            throw std::runtime_error("任务已取消");
         auto pcm = readChunk(chunkPath(dir, pos), id, pos);
         int64_t next = pos + static_cast<int64_t>(pcm.size());
         int64_t lo = std::max(first, pos), hi = std::min(end, next);

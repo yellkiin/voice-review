@@ -3,8 +3,7 @@
 #include <QJsonObject>
 #include <QList>
 #include <functional>
-#include <atomic>
-#include <memory>
+#include <stop_token>
 #include "store.hpp"
 class QWidget;
 class ServiceJobs {
@@ -15,13 +14,13 @@ class ServiceJobs {
     void exportNotes(QList<Note> notes, QString target, QString format, bool clipFiles, Done done);
     void settings(QString action, QString model, Done done);
     void cancel() {
-        if (cancel_)
-            cancel_->store(true);
+        cancel_.request_stop();
     }
 
   private:
     QWidget* owner_;
     QString root_;
-    std::shared_ptr<std::atomic_bool> cancel_;
-    void run(QString action, std::function<QJsonObject(const QString&)> prepare, Done done);
+    std::stop_source cancel_;
+    void run(QString action, std::function<QJsonObject(const QString&, std::stop_token)> prepare,
+             Done done);
 };

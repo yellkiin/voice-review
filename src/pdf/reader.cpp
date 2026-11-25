@@ -5,7 +5,6 @@
 #include <QClipboard>
 #include <QCryptographicHash>
 #include <QDir>
-#include <QElapsedTimer>
 #include <QFileInfo>
 #include <QHBoxLayout>
 #include <QImage>
@@ -322,17 +321,22 @@ class PageCanvas final : public QWidget {
                                 text.toStdWString(), token.toStdWString()};
     }
     int hit(QPoint pos, bool dragging = false) const {
-        if (!page->text || !rect().contains(pos))
+        if (!page->text || (!dragging && !rect().contains(pos)))
             return -1;
+        if (dragging) {
+            pos.setX(std::clamp(pos.x(), 0, width() - 1));
+            pos.setY(std::clamp(pos.y(), 0, height() - 1));
+        }
         double x, y;
         if (!api().FPDF_DeviceToPage(page->handle, 0, 0, width(), height(), 0, pos.x(), pos.y(), &x, &y))
             return -1;
         int glyph = api().FPDFText_GetCharIndexAtPos(page->text, x, y, 3, 3);
-        if (glyph < 0 && dragging)
-            glyph = api().FPDFText_GetCharIndexAtPos(page->text, x, y,
-                                                     std::max(api().FPDF_GetPageWidthF(page->handle),
-                                                              api().FPDF_GetPageHeightF(page->handle)),
-                                                     3);
+        if (glyph < 0 && dragging) {
+            // PDFium centers its hit box on x. Reach both page edges when the drag ends in a margin.
+            const auto spread = 2.0 * std::max(api().FPDF_GetPageWidthF(page->handle),
+                                               api().FPDF_GetPageHeightF(page->handle));
+            glyph = api().FPDFText_GetCharIndexAtPos(page->text, x, y, spread, 3);
+        }
         return glyph;
     }
     void mousePressEvent(QMouseEvent* e) override {
@@ -391,31 +395,78 @@ class PageCanvas final : public QWidget {
 };
 class PageScroll final : public QScrollArea {
   public:
-    explicit PageScroll(QSpinBox* number, QWidget* parent) : QScrollArea(parent), number_(number) {}
+    explicit PageScroll(QSpinBox* number, QWidget* parent) : QScrollArea(parent), number_(number) {
+        connect(number, &QSpinBox::valueChanged, this, [this] { edgeDistance_ = 0; });
+    }
 
   protected:
     void wheelEvent(QWheelEvent* event) override {
-        const auto delta = event->pixelDelta().isNull() ? event->angleDelta() : event->pixelDelta();
-        auto* bar = verticalScrollBar();
-        const bool next =
-            delta.y() < 0 && bar->value() == bar->maximum() && number_->value() < number_->maximum();
-        const bool back = delta.y() > 0 && bar->value() == bar->minimum() && number_->value() > 1;
-        if ((!next && !back) || std::abs(delta.x()) > std::abs(delta.y()) ||
-            event->modifiers() != Qt::NoModifier) {
+        const bool pixels = !event->pixelDelta().isNull();
+        const auto delta = pixels ? event->pixelDelta() : event->angleDelta();
+        if (event->phase() == Qt::ScrollBegin || event->phase() == Qt::ScrollEnd ||
+            pixels != pixelUnits_)
+            edgeDistance_ = 0;
+        pixelUnits_ = pixels;
+        if (event->modifiers() != Qt::NoModifier) {
+            edgeDistance_ = 0;
             QScrollArea::wheelEvent(event);
             return;
         }
-        event->accept();
-        if (turn_.isValid() && turn_.elapsed() < 220)
+        auto* bar = verticalScrollBar();
+        auto* horizontal = horizontalScrollBar();
+        if (pixels)
+            horizontal->setValue(horizontal->value() - delta.x());
+        const auto canTurn = [&](int distance) {
+            if (distance < 0)
+                return bar->value() == bar->maximum() && number_->value() < number_->maximum();
+            return distance > 0 && bar->value() == bar->minimum() && number_->value() > 1;
+        };
+        if (!canTurn(delta.y()) || std::abs(delta.x()) > std::abs(delta.y())) {
+            edgeDistance_ = 0;
+            if (pixels) {
+                bar->setValue(bar->value() - delta.y());
+                event->accept();
+            } else {
+                QScrollArea::wheelEvent(event);
+            }
             return;
-        number_->setValue(number_->value() + (next ? 1 : -1));
-        bar->setValue(next ? bar->minimum() : bar->maximum());
-        turn_.start();
+        }
+        event->accept();
+        if ((edgeDistance_ > 0) != (delta.y() > 0))
+            edgeDistance_ = 0;
+        int remaining = edgeDistance_ + delta.y();
+        edgeDistance_ = 0;
+        // A full wheel notch or a deliberate touchpad movement crosses the page edge.
+        const int threshold = pixels ? std::max(1, 4 * QApplication::startDragDistance()) : 120;
+        while (canTurn(remaining)) {
+            if (std::abs(remaining) < threshold) {
+                edgeDistance_ = remaining;
+                return;
+            }
+            const int x = horizontal->value();
+            const int oldPage = number_->value();
+            const bool next = remaining < 0;
+            number_->setValue(oldPage + (next ? 1 : -1));
+            if (oldPage == number_->value())
+                return;
+            bar->setValue(next ? bar->minimum() : bar->maximum());
+            horizontal->setValue(x);
+            remaining += next ? threshold : -threshold;
+        }
+        if (pixels) {
+            bar->setValue(bar->value() - remaining);
+        } else if (remaining) {
+            QWheelEvent rest(event->position(), event->globalPosition(), {}, {0, remaining},
+                             event->buttons(), event->modifiers(), event->phase(), event->inverted(),
+                             event->source(), event->pointingDevice());
+            QScrollArea::wheelEvent(&rest);
+        }
     }
 
   private:
     QSpinBox* number_;
-    QElapsedTimer turn_;
+    int edgeDistance_ = 0;
+    bool pixelUnits_ = false;
 };
 } // namespace
 
@@ -506,9 +557,18 @@ PdfReader::PdfReader(const QString& path) : data_(std::make_unique<Data>()) {
     connect(prev, &QPushButton::clicked, number, &QSpinBox::stepDown);
     connect(next, &QPushButton::clicked, number, &QSpinBox::stepUp);
     auto zoom = [=](double factor) {
+        const auto previousSize = canvas->size();
+        const auto center = canvas->mapFrom(scroll->viewport(), scroll->viewport()->rect().center());
         canvas->zoom = std::clamp(canvas->zoom * factor, .5, 4.);
         try {
             canvas->render();
+            const QPoint target(qRound(double(center.x()) * canvas->width() / previousSize.width()),
+                                qRound(double(center.y()) * canvas->height() / previousSize.height()));
+            const auto actual = canvas->mapFrom(scroll->viewport(), scroll->viewport()->rect().center());
+            scroll->horizontalScrollBar()->setValue(scroll->horizontalScrollBar()->value() + target.x() -
+                                                    actual.x());
+            scroll->verticalScrollBar()->setValue(scroll->verticalScrollBar()->value() + target.y() -
+                                                  actual.y());
         } catch (const std::exception& error) {
             status->setText(QString::fromUtf8(error.what()));
         }

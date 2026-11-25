@@ -10,10 +10,13 @@
 #include <QProcess>
 #include <QPushButton>
 #include <QScrollArea>
+#include <QScrollBar>
 #include <QSpinBox>
 #include <QTemporaryDir>
 #include <QTextDocumentFragment>
 #include <QThread>
+#include <QWheelEvent>
+#include <cmath>
 #include <cstdio>
 #include <stdexcept>
 
@@ -22,8 +25,9 @@ void require(bool value, const char* message) {
     if (!value)
         throw std::runtime_error(message);
 }
-QByteArray makePdf(bool changed = false) {
-    const QByteArray commands("BT /F1 18 Tf 30 160 Td (repeat) Tj 0 -50 Td (repeat) Tj ET");
+QByteArray makePdf(bool changed, bool large) {
+    const QByteArray commands = large ? "BT /F1 18 Tf 300 820 Td (repeat) Tj 0 -60 Td (repeat) Tj ET"
+                                      : "BT /F1 18 Tf 30 160 Td (repeat) Tj 0 -50 Td (repeat) Tj ET";
     const QByteArray scan("q 200 0 0 150 25 20 cm /Scan Do Q");
     QList<QByteArray> objects{
         "<< /Type /Catalog /Pages 2 0 R >>",
@@ -39,6 +43,9 @@ QByteArray makePdf(bool changed = false) {
         "<< /Length " + QByteArray::number(scan.size()) + " >>\nstream\n" + scan + "\nendstream",
         "<< /Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceGray /BitsPerComponent "
         "8 /Filter /ASCIIHexDecode /Length 9 >>\nstream\n80C0E0F0>\nendstream"};
+    if (large)
+        for (auto& object : objects)
+            object.replace("/MediaBox [0 0 250 200]", "/MediaBox [0 0 640 1000]");
     QByteArray bytes = changed ? "%PDF-1.7\n% revised\n" : "%PDF-1.7\n";
     QList<int> offsets;
     for (int index = 0; index < objects.size(); ++index) {
@@ -53,9 +60,9 @@ QByteArray makePdf(bool changed = false) {
     return bytes + "trailer\n<< /Size " + entries + " /Root 1 0 R >>\nstartxref\n" +
            QByteArray::number(xref) + "\n%%EOF\n";
 }
-void writePdf(const QString& path, bool changed = false) {
+void writePdf(const QString& path, bool changed = false, bool large = false) {
     QFile file(path);
-    auto bytes = makePdf(changed);
+    auto bytes = makePdf(changed, large);
     require(file.open(QIODevice::WriteOnly) && file.write(bytes) == bytes.size(), "write fixture");
 }
 void drag(QWidget* page, QPointF a, QPointF b) {
@@ -98,6 +105,138 @@ PdfReader* activePdf(const QString& path) {
             return reader;
     }
     throw std::runtime_error("sidebar did not open fixture PDF");
+}
+void wheel(QScrollArea* scroll, QPoint pixels, QPoint angles,
+           Qt::ScrollPhase phase = Qt::NoScrollPhase) {
+    auto* viewport = scroll->viewport();
+    const auto pos = viewport->rect().center();
+    QWheelEvent event(pos, viewport->mapToGlobal(pos), pixels, angles, Qt::NoButton, Qt::NoModifier,
+                      phase, false);
+    QApplication::sendEvent(viewport, &event);
+}
+void wheelTurns(const QString& path) {
+    PdfReader reader(path);
+    reader.show();
+    QApplication::processEvents();
+    auto* scroll = reader.findChild<QScrollArea*>();
+    auto* number = reader.findChild<QSpinBox*>("pdfPageNumber");
+    wheel(scroll, {}, {0, -120});
+    require(number->value() == 2, "one notch turns to next page");
+    wheel(scroll, {}, {0, 120});
+    require(number->value() == 1, "immediate reverse wheel returns to previous page");
+    for (int i = 0; i < 3; ++i)
+        wheel(scroll, {}, {0, -30});
+    require(number->value() == 1, "partial wheel notches accumulate before crossing a page");
+    wheel(scroll, {}, {0, -30});
+    require(number->value() == 2, "four partial wheel notches advance exactly one page");
+    wheel(scroll, {}, {0, -120});
+    require(number->value() == 3, "two successive whole notches can turn two pages");
+    wheel(scroll, {}, {0, 240});
+    require(number->value() == 1, "two notches delivered together traverse two short pages");
+    wheel(scroll, {}, {0, -30});
+    number->setValue(3);
+    number->setValue(1);
+    wheel(scroll, {}, {0, -90});
+    require(number->value() == 1,
+            "manual page navigation discards partial notches from the previous page");
+    number->setValue(3);
+    wheel(scroll, {12, 1}, {0, 0}, Qt::ScrollUpdate);
+    require(number->value() == 3, "horizontal touchpad scroll cannot turn a page");
+}
+QRect yellowBounds(QWidget* viewport) {
+    const auto image = viewport->grab().toImage();
+    QRect result;
+    for (int y = 0; y < image.height(); ++y)
+        for (int x = 0; x < image.width(); ++x) {
+            const auto color = image.pixelColor(x, y);
+            if (color.red() > 150 && color.red() > color.blue() + 60 &&
+                color.green() > color.blue() + 30)
+                result |= QRect(x, y, 1, 1);
+        }
+    return result;
+}
+void longPage(const QString& path) {
+    PdfReader reader(path);
+    reader.resize(550, 340);
+    reader.show();
+    QApplication::processEvents();
+    auto* page = reader.findChild<QWidget*>("pdfPageCanvas");
+    auto* scroll = reader.findChild<QScrollArea*>();
+    auto* viewport = scroll->viewport();
+    auto* h = scroll->horizontalScrollBar();
+    auto* v = scroll->verticalScrollBar();
+    h->setValue(240);
+    v->setValue(240);
+    drag(page, {305 * 1.5, 235 * 1.5}, {359 * 1.5, 235 * 1.5});
+    const auto target = reader.selection();
+    require(target && target->quote == L"repeat", "long page selected exact duplicate");
+    reader.setHighlights({*target});
+    drag(page, {80, 80}, {80, 80});
+    const auto initial = yellowBounds(viewport);
+    require(!initial.isEmpty(), "second quote visible before scrolling");
+    const auto dpr = viewport->devicePixelRatioF();
+    for (const auto delta : {QPoint(-11, -17), QPoint(5, 9), QPoint(6, 8)}) {
+        const auto before = yellowBounds(viewport);
+        const auto start = QPoint(h->value(), v->value());
+        wheel(scroll, delta, {}, Qt::ScrollUpdate);
+        require(QPoint(h->value(), v->value()) == start - delta,
+                "diagonal precision wheel pans both axes exactly");
+        const auto measured = yellowBounds(viewport);
+        const auto expected = before.translated(qRound(delta.x() * dpr), qRound(delta.y() * dpr));
+        auto samePixel = [](QPoint a, QPoint b) {
+            return std::abs(a.x() - b.x()) <= 1 && std::abs(a.y() - b.y()) <= 1;
+        };
+        require(!measured.isEmpty() && samePixel(measured.topLeft(), expected.topLeft()) &&
+                    samePixel(measured.bottomRight(), expected.bottomRight()),
+                "highlight follows both scroll axes in the same paint within device-pixel rounding");
+    }
+    auto normalizedCenter = [&] {
+        const auto pos = page->mapFrom(viewport, viewport->rect().center());
+        return QPointF(double(pos.x()) / page->width(), double(pos.y()) / page->height());
+    };
+    const auto center = normalizedCenter();
+    for (auto* button : reader.findChildren<QPushButton*>())
+        if (button->text() == QStringLiteral("放大"))
+            button->click();
+    const auto after = normalizedCenter() - center;
+    require(std::abs(after.x()) * page->width() < 2 && std::abs(after.y()) * page->height() < 2,
+            "zoom keeps reading location at center of viewport");
+    auto* number = reader.findChild<QSpinBox*>("pdfPageNumber");
+    v->setValue(v->maximum());
+    const auto x = h->value();
+    wheel(scroll, {}, {0, -120});
+    require(number->value() == 2 && v->value() == 0 && h->value() == x,
+            "forward page turn preserves horizontal reading position");
+    wheel(scroll, {}, {0, 120});
+    require(number->value() == 1 && v->value() == v->maximum() && h->value() == x,
+            "reverse page turn lands at bottom and preserves horizontal position");
+    require(reader.reveal(*target) && reader.selection()->token == target->token,
+            "reveal after zoom and page turns restores the exact duplicate");
+    require(
+        viewport->rect().contains(page->mapTo(
+            viewport, QPoint(qRound(330. * page->width() / 640), qRound(235. * page->height() / 1000)))),
+        "revealed duplicate scrolled into view");
+}
+void closeSource(const QString& path, const QString& project) {
+    QCoreApplication::setOrganizationName("VoiceReviewFixture");
+    QCoreApplication::setApplicationName("PDF close");
+    QSettings::setDefaultFormat(QSettings::IniFormat);
+    QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, project);
+    {
+        Store store(project);
+        const auto rec = store.begin(path, true);
+        store.closeRecording(rec, 16);
+    }
+    Sidebar sidebar(project);
+    sidebar.openFile(path);
+    auto* global = sidebar.findChild<QPushButton*>("compactGlobal");
+    auto* clip = sidebar.findChild<QPushButton*>("compactClip");
+    require(global->isEnabled() && clip->isEnabled(), "PDF opens with both recording actions available");
+    activePdf(path)->close();
+    QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    require(!global->isEnabled() && !clip->isEnabled(), "closing PDF disables both recording actions");
+    require(sidebar.findChild<QListWidget*>()->count() == 1,
+            "saved notes stay accessible after closing PDF");
 }
 void liveMicrophone(const QString& path, const QString& project, const QString& toolbarImage) {
     // Opt-in only. Both tracks use disposable files and the application's normal recording backend.
@@ -274,11 +413,22 @@ int main(int argc, char** argv) {
             liveMicrophone(path, dir.filePath("临时审阅"), image);
             return 0;
         }
+        if (app.arguments().contains("--close")) {
+            closeSource(path, dir.filePath("closed"));
+            std::puts(
+                "PDF: closing the source disables both recording actions and keeps existing notes.");
+            return 0;
+        }
+        wheelTurns(path);
+        const auto large = dir.filePath("long.pdf");
+        writePdf(large, false, true);
+        longPage(large);
         voice::Selection saved;
         voice::Selection area;
         {
             PdfReader reader(path);
-            require(!reader.testAttribute(Qt::WA_QuitOnClose), "closing a PDF leaves the recording sidebar running");
+            require(!reader.testAttribute(Qt::WA_QuitOnClose),
+                    "closing a PDF leaves the recording sidebar running");
             reader.show();
             app.processEvents();
             auto* page = reader.findChild<QWidget*>("pdfPageCanvas");
@@ -305,6 +455,10 @@ int main(int argc, char** argv) {
                  {140 * page->width() / 250., 85 * page->height() / 200.});
             require(reader.selection() && reader.selection()->token == saved.token,
                     "releasing a drag beyond the last glyph selects to line end");
+            drag(page, {35 * page->width() / 250., 85 * page->height() / 200.},
+                 {double(page->width() + 8), 85 * page->height() / 200.});
+            require(reader.selection() && reader.selection()->token == saved.token,
+                    "releasing outside page edge keeps the whole selected line");
             number->setValue(3);
             require(!reader.selection(), "image-only page clears old text selection");
             const auto scan = page->grab().toImage();

@@ -113,6 +113,22 @@ static void timeline(const fs::path& root) {
     rejects([&] { ChunkWriter reuse(dir); }, "existing recording overwritten");
     auto files = chunks(dir);
     require(files.size() >= 3, "chunk rollover");
+    HANDLE unrelated = CreateFileW(files.front().c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING,
+                                   FILE_ATTRIBUTE_NORMAL, nullptr);
+    require(unrelated != INVALID_HANDLE_VALUE, "could not isolate the beginning of the recording");
+    try {
+        renderWave(dir, 960120, 960130, root / "clip.wav");
+    } catch (...) {
+        CloseHandle(unrelated);
+        throw std::runtime_error("late clip decoded unrelated earlier audio");
+    }
+    CloseHandle(unrelated);
+    checkWave(root / "clip.wav", 960120, 960130);
+    std::stop_source cancel;
+    cancel.request_stop();
+    rejects([&] { renderWave(dir, 0, 960846, root / "clip.wav", cancel.get_token()); },
+            "cancelled audio preparation still completed");
+    checkWave(root / "clip.wav", 960120, 960130);
     auto last = files.back();
     auto damaged = root / "damaged";
     fs::copy(dir, damaged, fs::copy_options::recursive);

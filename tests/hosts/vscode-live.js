@@ -15,7 +15,8 @@ async function run() {
     for (const ext of ['py','cpp','h','md','c','cc','cxx','hpp','txt','m']) {
       const name = path.basename(dir)+'-fixture.'+ext;
       const file = path.join(dir,name);
-      await fs.writeFile(file,'same\r\nsame\r\nlast','utf8');
+      const scrollRows = ext === 'py' ? '\r\n' + Array.from({length:240},(_,i)=>'line '+i).join('\r\n') : '';
+      await fs.writeFile(file,'same\r\nsame\r\nlast'+scrollRows,'utf8');
       const doc = await vscode.workspace.openTextDocument(file);
       let editor = await vscode.window.showTextDocument(doc,{preview:false});
       editor.selection = new vscode.Selection(1,0,1,4);
@@ -39,6 +40,46 @@ async function run() {
       assert.equal(await paint(token),1,'creation must paint the original duplicate');
       assert.equal(await paint(),0,'deleting the last note clears its decoration');
       assert.equal(await paint(token),1,'restore paints again');
+      if(ext==='py') {
+        const epoch=/^vsc\.([0-9a-f]{32})\./.exec(token)[1];
+        const marker=path.join(process.env.LOCALAPPDATA,'VoiceReview','CodeBridge',epoch);
+        const handshake=await fs.readFile(marker);
+        try {
+          await fs.writeFile(marker,handshake.subarray(0,64));
+          await assert.rejects(()=>invoke(window,'document'),/VS Code bridge unavailable/,
+            'an older extension must take the normal upgrade path');
+        } finally {
+          await fs.writeFile(marker,handshake);
+        }
+        const inView=()=>editor.visibleRanges.some(view=>view.contains(editor.selection.start));
+        const until=async(test,message)=>{
+          for(let i=0;i<40 && !test();i++) await wait(25);
+          assert.ok(test(),message);
+        };
+        await vscode.commands.executeCommand('editorScroll',{to:'down',by:'line',value:110,revealCursor:false});
+        await until(()=>!inView(),'the editor must actually scroll the selection out of view');
+        const bottom=editor.visibleRanges[0].start.line;
+        await vscode.commands.executeCommand('editorScroll',{to:'up',by:'line',value:8,revealCursor:false});
+        await until(()=>editor.visibleRanges[0].start.line<bottom,'reverse scroll must move the viewport');
+        assert.ok(!inView());
+        assert.equal(editor.selection.start.line,1,'scrolling leaves the second duplicate selected');
+        assert.equal((await invoke(window,token)).trim(),'verified','a read-only check preserves the viewport');
+        assert.ok(!inView());
+        assert.equal((await invoke('--locate',window,file,token,'scroll')).trim(),'selected');
+        await until(inView,'locating an already selected note must scroll it back into view');
+        assert.equal(editor.selection.start.line,1);
+        await log('PASS VS Code offscreen selection after forward and reverse scrolling');
+        const split=await vscode.window.showTextDocument(doc,{viewColumn:vscode.ViewColumn.Beside,preview:false});
+        assert.notEqual(split.viewColumn,editor.viewColumn);
+        split.selection=new vscode.Selection(0,0,0,4);
+        assert.equal(await paint(token),2,'both views paint the same document anchor');
+        assert.equal((await invoke('--locate',window,file,token,'split')).trim(),'selected',
+          'a painted note must reveal its exact range in the active split');
+        assert.equal(split.selection.start.line,1);
+        await vscode.commands.executeCommand('workbench.action.closeActiveEditor');
+        editor=await vscode.window.showTextDocument(doc,{viewColumn:editor.viewColumn,preview:false});
+        await log('PASS VS Code same document in two editor groups');
+      }
       if(ext==='md') {
         assert.ok(await editor.edit(b=>b.insert(new vscode.Position(2,4),'!')));
         editor.selection=new vscode.Selection(1,1,1,4);

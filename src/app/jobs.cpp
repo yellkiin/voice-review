@@ -26,22 +26,24 @@ QString script() {
         throw std::runtime_error("安装目录缺少转写与导出组件");
     return p;
 }
-QJsonArray makeVolumes(const Note& note, const QString& root, const QString& stage, qint64 limit) {
+QJsonArray makeVolumes(const Note& note, const QString& root, const QString& stage, qint64 limit,
+                       std::stop_token cancel) {
     QJsonArray volumes;
     for (qint64 first = note.start; first < note.end;) {
         const auto end = qMin(note.end, first + limit);
         const auto file = stage + "/" + note.id + "-" + QString::number(volumes.size() + 1) + ".wav";
-        voice::renderWave(path(root + "/audio/" + note.recording), first, end, path(file));
+        voice::renderWave(path(root + "/audio/" + note.recording), first, end, path(file), cancel);
         volumes.append(QJsonObject{{"wave", file}, {"first_sample", first}, {"end_sample", end}});
         first = end;
     }
     return volumes;
 }
 } // namespace
-void ServiceJobs::run(QString action, std::function<QJsonObject(const QString&)> prepare, Done done) {
+void ServiceJobs::run(QString action,
+                      std::function<QJsonObject(const QString&, std::stop_token)> prepare, Done done) {
     QPointer<QWidget> view = owner_;
-    cancel_ = std::make_shared<std::atomic_bool>(false);
-    auto cancel = cancel_;
+    cancel_ = std::stop_source{};
+    auto cancel = cancel_.get_token();
     QThreadPool::globalInstance()->start([action, prepare, done, view, cancel] {
         QString result;
         bool ok = false;
@@ -49,9 +51,26 @@ void ServiceJobs::run(QString action, std::function<QJsonObject(const QString&)>
             QTemporaryDir temp;
             if (!temp.isValid())
                 throw std::runtime_error("无法创建任务目录");
-            const auto data = prepare(temp.path());
-            if (cancel->load())
+            auto data = prepare(temp.path(), cancel);
+            if (cancel.stop_requested())
                 throw std::runtime_error("任务已取消");
+            std::unique_ptr<QTemporaryDir> exportStage;
+            QString exportTarget;
+            if (action == "Export") {
+                exportTarget = data.value("directory").toString();
+                const QFileInfo target(exportTarget);
+                if (!target.isAbsolute() || target.exists())
+                    throw std::runtime_error("请选择新的报告目录。");
+                const auto parent = target.absoluteDir();
+                if (!parent.mkpath("."))
+                    throw std::runtime_error("无法创建报告目录。");
+                // The child may be killed while writing. Keep its entire output in a directory
+                // owned by this worker, on the same volume as the final report.
+                exportStage = std::make_unique<QTemporaryDir>(parent.filePath(".voice-review-XXXXXX"));
+                if (!exportStage->isValid())
+                    throw std::runtime_error("无法创建临时报告目录。");
+                data["directory"] = exportStage->filePath("report");
+            }
             QFile in(temp.filePath("request.json"));
             if (!in.open(QIODevice::WriteOnly))
                 throw std::runtime_error("写入任务失败");
@@ -81,7 +100,7 @@ void ServiceJobs::run(QString action, std::function<QJsonObject(const QString&)>
                 }
             }
             while (proc.state() != QProcess::NotRunning && !proc.waitForFinished(150)) {
-                if (cancel->load()) {
+                if (cancel.stop_requested()) {
                     if (job)
                         TerminateJobObject(job, 1);
                     proc.kill();
@@ -91,7 +110,7 @@ void ServiceJobs::run(QString action, std::function<QJsonObject(const QString&)>
             }
             if (job)
                 CloseHandle(job);
-            if (cancel->load())
+            if (cancel.stop_requested())
                 throw std::runtime_error("任务已取消");
             QFile out(resultPath);
             if (!out.open(QIODevice::ReadOnly))
@@ -100,6 +119,11 @@ void ServiceJobs::run(QString action, std::function<QJsonObject(const QString&)>
             ok = r.value("ok").toBool();
             result = ok ? r.value("text").toString(r.value("directory").toString())
                         : r.value("error").toString();
+            if (ok && exportStage) {
+                ok = MoveFileExW(path(exportStage->filePath("report")).c_str(),
+                                 path(exportTarget).c_str(), MOVEFILE_WRITE_THROUGH);
+                result = ok ? exportTarget : QStringLiteral("无法保存报告，请检查目标目录。");
+            }
         } catch (const std::exception& ex) {
             result = QString::fromUtf8(ex.what());
         }
@@ -117,9 +141,9 @@ void ServiceJobs::transcribe(Note n, QString provider, QString model, Done done)
     QDir().mkpath(root + "/jobs");
     run(
         "Transcribe",
-        [=](const QString& dir) {
+        [=](const QString& dir, std::stop_token cancel) {
             QJsonArray waves;
-            for (const auto& volume : makeVolumes(n, root, dir, 16000LL * 60 * 30))
+            for (const auto& volume : makeVolumes(n, root, dir, 16000LL * 60 * 30, cancel))
                 waves.append(volume.toObject().value("wave"));
             QJsonObject request{{"provider", provider},
                                 {"language", "auto"},
@@ -138,7 +162,7 @@ void ServiceJobs::exportNotes(QList<Note> notes, QString target, QString format,
     auto root = root_;
     run(
         "Export",
-        [=](const QString& dir) {
+        [=](const QString& dir, std::stop_token cancel) {
             QJsonArray items;
             QHash<QString, QList<QPair<qint64, qint64>>> full;
             for (const auto& n : notes)
@@ -165,7 +189,7 @@ void ServiceJobs::exportNotes(QList<Note> notes, QString target, QString format,
                                          return span.first <= n.start && span.second >= n.end;
                                      });
                 if (n.kind == "full" || clipFiles || !covered) {
-                    auto volumes = makeVolumes(n, root, dir, 16000LL * 60 * 60 * 24);
+                    auto volumes = makeVolumes(n, root, dir, 16000LL * 60 * 60 * 24, cancel);
                     if (volumes.size() == 1)
                         entry["wave"] = volumes[0].toObject().value("wave");
                     else
@@ -178,5 +202,7 @@ void ServiceJobs::exportNotes(QList<Note> notes, QString target, QString format,
         done);
 }
 void ServiceJobs::settings(QString action, QString model, Done done) {
-    run(action, [model](const QString&) { return QJsonObject{{"model", model}}; }, done);
+    run(
+        action, [model](const QString&, std::stop_token) { return QJsonObject{{"model", model}}; },
+        done);
 }

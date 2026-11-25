@@ -111,7 +111,8 @@ try {
             $app=New-Object -ComObject VisualStudio.DTE.10.0
             $app.MainWindow.Visible=$true
             $file=Join-Path $dir 'fixture.cpp'
-            [IO.File]::WriteAllText($file,'repeat alpha repeat')
+            $rows=@('repeat alpha repeat')+@(1..240 | ForEach-Object {"// filler $_"})
+            [IO.File]::WriteAllLines($file,$rows)
             $null=$app.ItemOperations.OpenFile($file)
             $sel=$app.ActiveDocument.Selection
             $sel.MoveToLineAndOffset(1,1,$false)
@@ -134,6 +135,29 @@ try {
             $sel.MoveToLineAndOffset(1,7,$true)
             if((& $Probe --locate-source $window $file $anchor[3] $anchor[4]) -ne 'selected' -or $sel.TopPoint.LineCharOffset -ne 14){throw 'Second duplicate not selected'}
             if((Get-FileHash -LiteralPath $file).Hash -ne $original -or !$app.ActiveDocument.Saved){throw 'Location changed the saved file'}
+            $point=$sel.TopPoint.CreateEditPoint()
+            $point.MoveToLineAndOffset(180,1)
+            $null=$point.TryToShow(0)
+            if($sel.TextPane.StartPoint.Line -lt 60 -or $sel.TopPoint.Line -ne 1){throw 'Fixture did not scroll the selection offscreen'}
+            $below=$sel.TextPane.StartPoint.Line
+            $point.MoveToLineAndOffset(90,1)
+            $null=$point.TryToShow(0)
+            if($sel.TextPane.StartPoint.Line -ge $below -or $sel.TextPane.StartPoint.Line -le 1 -or $sel.Text -ne 'repeat'){throw 'Reverse scroll lost the original or failed to move'}
+            if((& $Probe --locate-source $window $file $anchor[3] $anchor[4]) -ne 'selected' -or $sel.TextPane.StartPoint.Line -ne 1 -or $sel.TopPoint.LineCharOffset -ne 14){throw 'Offscreen original not brought back into the viewport'}
+            'PASS Visual Studio selection through forward and reverse scrolling; located second duplicate back in view'
+            $sel.MoveToLineAndOffset(1,3,$false)
+            $sel.Mode=1
+            $sel.MoveToLineAndOffset(3,6,$true)
+            if(!$sel.Mode -or $sel.IsEmpty){throw 'Fixture did not create a rectangular selection'}
+            $previous=$ErrorActionPreference
+            $ErrorActionPreference='Continue'
+            $null=& $Probe $window 2>&1
+            $captureCode=$LASTEXITCODE
+            $ErrorActionPreference=$previous
+            $sel.Collapse()
+            $sel.Mode=0
+            if(!$captureCode){throw 'Rectangular selection incorrectly captured as a continuous span'}
+            'PASS Visual Studio rejects rectangular selections'
             $sel.MoveToLineAndOffset(1,1,$false)
             $sel.Insert('changed ')
             $sel.MoveToLineAndOffset(1,1,$false)

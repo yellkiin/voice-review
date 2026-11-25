@@ -16,11 +16,19 @@ try {
         $cli=(Get-Command code.cmd -ErrorAction Stop).Source
         $null=& $cli --user-data-dir "$fixture/profile" --extensions-dir $install --list-extensions --show-versions
         if($LASTEXITCODE){throw 'Could not initialize isolated VS Code extension profile'}
+        $old=Join-Path $fixture 'previous'
+        $null=New-Item -ItemType Directory -Path "$old/bridges/vscode" -Force
+        Copy-Item -Path "$root/bridges/vscode/*" -Destination "$old/bridges/vscode"
+        $oldManifest=Get-Content -Raw -Encoding UTF8 -LiteralPath "$old/bridges/vscode/package.json" | ConvertFrom-Json
+        $oldManifest.version='1.1.1'
+        $oldManifest | ConvertTo-Json -Depth 12 | Set-Content -Encoding UTF8 -LiteralPath "$old/bridges/vscode/package.json"
+        & $script -Editor VSCode -SourceRoot $old -ExtensionsRoot $install
     }
     & $script -Editor VSCode -SourceRoot $root -ExtensionsRoot $install
     if($CheckVSCode){
         $actualInstalled=@(& $cli --user-data-dir "$fixture/profile" --extensions-dir $install --list-extensions --show-versions)
         if($actualInstalled -notcontains ('voice-review-local.voice-review-selection@'+$manifest.version)){throw 'Real VS Code CLI did not discover the installed extension'}
+        if($actualInstalled -contains 'voice-review-local.voice-review-selection@1.1.1'){throw 'The superseded extension is still active in the profile'}
         'PASS installed local extension discovered by VS Code CLI'
     }
     if(!(Test-Path -LiteralPath "$dest/package.json")){throw 'Extension not installed'}

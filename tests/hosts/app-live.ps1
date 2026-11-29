@@ -344,8 +344,9 @@ try {
     $doc.Activate()
     if($SingleClick) {
         # Click before the debounced preview has read the new selection.
+        $target=[intptr]$doc.ActiveWindow.Hwnd
+        if(![VoiceReviewFixture]::FocusFixture($target)){throw ('Cannot focus the Word fixture: '+[VoiceReviewFixture]::FocusState($target))}
         $doc.Range(0,0).Select()
-        $null=[VoiceReviewFixture]::SetForegroundWindow([intptr]$doc.ActiveWindow.Hwnd)
         $null=Wait-Element '*请选择原文*'
         $start=(Wait-Element '开始选区批注' 'Button' $true).GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern)
         [VoiceReviewFixture]::LimitMicrophone($script:window)

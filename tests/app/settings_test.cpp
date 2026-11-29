@@ -214,10 +214,12 @@ int main(int argc, char** argv) {
         scroll->ensureWidgetVisible(cloudKey);
         check(!cloudKey->visibleRegion().isEmpty() && !buttons->visibleRegion().isEmpty(),
               "model credentials or save controls are clipped on a short screen");
-        model->setCurrentIndex(model->findData("base"));
+        const auto turboIndex = model->findData("large-v3-turbo-q5_0");
+        check(turboIndex >= 0, "missing high-accuracy local model");
+        model->setCurrentIndex(turboIndex);
         provider->setCurrentIndex(provider->findData("local"));
         control<QPushButton>(window, "installModel")->click();
-        check(installation == "base" && prefs.value("model") == "small",
+        check(installation == "large-v3-turbo-q5_0" && prefs.value("model") == "small",
               "install must use the current draft without committing defaults");
         control<QPushButton>(window, "setDeepSeekKey")->click();
         tabs->setCurrentIndex(2);
@@ -235,7 +237,8 @@ int main(int argc, char** argv) {
         buttons->button(QDialogButtonBox::Save)->click();
         QSettings persisted(prefs.fileName(), QSettings::IniFormat);
         check(window.result() == QDialog::Accepted && persisted.value("hotKey").toUInt() == 'U' &&
-                  persisted.value("hotMods").toUInt() == MOD_ALT && persisted.value("model") == "base" &&
+                  persisted.value("hotMods").toUInt() == MOD_ALT &&
+                  persisted.value("model") == "large-v3-turbo-q5_0" &&
                   persisted.value("provider") == "local" && persisted.value("audioMode") == "wasapi",
               "saved settings mismatch");
         SettingsDialog cancel(prefs, actions, MOD_ALT, 'U');

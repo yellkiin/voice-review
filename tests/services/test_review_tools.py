@@ -1,10 +1,13 @@
+import hashlib
 import json
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
 from pathlib import Path
 import shutil
 import struct
 import subprocess
 import tempfile
+import threading
 import unittest
 import wave
 import xml.etree.ElementTree as ET
@@ -173,14 +176,83 @@ class ReviewServicesTest(unittest.TestCase):
         self.assertFalse(target.exists())
 
     def test_local_requires_explicit_installation(self):
-        response = self.run_tool('Transcribe', provider='local', model='base', wave=str(self.wave), language='auto')
-        self.assertFalse(response['ok'])
-        self.assertIn('安装', response['error'])
+        for model in ['base', 'small', 'large-v3-turbo-q5_0']:
+            with self.subTest(model=model):
+                response = self.run_tool('Transcribe', provider='local', model=model, wave=str(self.wave), language='auto')
+                self.assertFalse(response['ok'])
+                self.assertIn('安装', response['error'])
 
     def test_offline_import_rejects_bad_model_without_network(self):
         response = self.run_tool('InstallLocal', model='base', modelPath=str(self.wave), archivePath=str(self.wave))
         self.assertFalse(response['ok'])
         self.assertRegex(response['error'], '大小|校验')
+
+    def test_large_model_transfer_reassembles_requested_byte_ranges(self):
+        content = b'whisper-model-fixture'
+        requests = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                header = self.headers['Range']
+                requests.append(header)
+                first, last = map(int, header.removeprefix('bytes=').split('-'))
+                if self.path == '/whole' or (self.path == '/wrong' and first):
+                    self.send_response(200)
+                    self.send_header('Content-Length', str(len(content)))
+                    self.end_headers()
+                    self.wfile.write(content)
+                    return
+                self.send_response(206)
+                self.send_header('Content-Range', f'bytes {first}-{last}/{len(content)}')
+                self.send_header('Content-Length', str(last-first+1))
+                self.end_headers()
+                self.wfile.write(content[first:last+1])
+
+            def log_message(self, *args):
+                pass
+
+        with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
+            thread = threading.Thread(target=server.serve_forever)
+            thread.start()
+            try:
+                data = self.directory / '数据'
+                models = data / 'VoiceReview/whisper'
+                (models / 'engine-1.8.2').mkdir(parents=True)
+                (models / 'engine-1.8.2/whisper-cli.exe').touch()
+                dest = models / 'ggml-fixture.bin'
+                install = """
+                    $ErrorActionPreference='Stop'
+                    . $env:VR_SOURCE
+                    $whisperModels.fixture=@{Size=21; Sha=$env:VR_SHA; Ranged=$true}
+                    $transfer=${function:Receive-WhisperRanges}
+                    function Receive-WhisperRanges($Url,$Destination,$Size) {
+                        & $transfer $env:VR_URL $Destination $Size 8
+                    }
+                    Install-Whisper @{model='fixture'}
+                """
+                for endpoint, success, ranges in [
+                    ('wrong', False, ['bytes=0-7', 'bytes=8-15']),
+                    ('model', True, ['bytes=0-7', 'bytes=8-15', 'bytes=16-20']),
+                    ('whole', True, ['bytes=0-7']),
+                ]:
+                    with self.subTest(endpoint=endpoint):
+                        requests.clear()
+                        env = dict(os.environ, LOCALAPPDATA=str(data),
+                                   VR_SOURCE=str(ROOT / 'src/services/Whisper.ps1'),
+                                   VR_URL=f'http://127.0.0.1:{server.server_port}/{endpoint}',
+                                   VR_SHA=hashlib.sha256(content).hexdigest())
+                        proc = subprocess.run(PS[:-1] + ['-Command', install], env=env,
+                                              capture_output=True, timeout=25)
+                        self.assertEqual(proc.returncode == 0, success, proc.stderr.decode(errors='replace'))
+                        self.assertEqual(requests, ranges)
+                        self.assertFalse(list(models.glob('install-*')))
+                        self.assertEqual(dest.exists(), success)
+                        if success:
+                            self.assertEqual(dest.read_bytes(), content)
+                            dest.unlink()
+            finally:
+                server.shutdown()
+                thread.join()
 
     def test_unknown_provider_cannot_send_audio(self):
         response = self.run_tool('Transcribe', provider='local-misspelled', model='base', wave=str(self.wave))
@@ -297,13 +369,19 @@ class ReviewServicesTest(unittest.TestCase):
         if proc.returncode == 3:
             self.skipTest('Requires a local Simplified Chinese speech synthesis voice')
         self.assertEqual(proc.returncode, 0, proc.stderr.decode(errors='replace'))
-        installed=self.run_tool('InstallLocal',model='base',modelPath=str(fixtures / 'ggml-base.bin'),
-                                archivePath=str(fixtures / 'whisper-bin-x64.zip'))
-        self.assertTrue(installed['ok'],installed)
-        result=self.run_tool('Transcribe',provider='local',model='base',language='auto',wave=str(self.wave))
-        self.assertTrue(result['ok'], result)
-        self.assertRegex(result['text'],'温度|溫度')
-        self.assertRegex(result['text'],'时间|時間|实验|實驗')
+        models = {'base': fixtures / 'ggml-base.bin'}
+        if os.environ.get('VOICE_REVIEW_TEST_TURBO_MODEL'):
+            models['large-v3-turbo-q5_0'] = Path(os.environ['VOICE_REVIEW_TEST_TURBO_MODEL'])
+        for model, weights in models.items():
+            with self.subTest(model=model):
+                installed = self.run_tool('InstallLocal', model=model, modelPath=str(weights),
+                                          archivePath=str(fixtures / 'whisper-bin-x64.zip'))
+                self.assertTrue(installed['ok'], installed)
+                result = self.run_tool('Transcribe', provider='local', model=model,
+                                       language='auto', wave=str(self.wave))
+                self.assertTrue(result['ok'], result)
+                self.assertRegex(result['text'], '温度|溫度')
+                self.assertRegex(result['text'], '时间|時間|实验|實驗')
 
     @unittest.skipUnless(os.environ.get('VOICE_REVIEW_TEST_WORD') == '1', 'Requires installed Microsoft Word')
     def test_moved_report_opens_in_microsoft_word(self):

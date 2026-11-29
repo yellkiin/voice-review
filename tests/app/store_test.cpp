@@ -161,6 +161,7 @@ int main(int argc, char** argv) {
         check(old.open(), "legacy fixture open");
         QSqlQuery q(old);
         check(q.exec("DROP INDEX recording_document_file"), "legacy fixture index");
+        check(q.exec("DROP INDEX recording_file_id"), "legacy file ID index");
         check(q.exec("ALTER TABLE recording DROP COLUMN file_id"), "legacy fixture schema");
         old.close();
     }

@@ -4,6 +4,7 @@
 #include <QRegularExpression>
 #include <QUuid>
 #include <QHash>
+#include <QSet>
 #include <windows.h>
 #include <stdexcept>
 namespace {
@@ -54,6 +55,7 @@ Store::Store(const QString& dir)
     if (!hasFileId)
         sql("ALTER TABLE recording ADD COLUMN file_id TEXT NOT NULL DEFAULT ''");
     sql("CREATE INDEX IF NOT EXISTS recording_document_file ON recording(document,file_id)");
+    sql("CREATE INDEX IF NOT EXISTS recording_file_id ON recording(file_id)");
 }
 Store::~Store() {
     db_.close();
@@ -133,6 +135,15 @@ QString Store::addGlobal(const QString& recording, qint64 start) {
 void Store::requestEnd(const QString& n, qint64 e) {
     sql("UPDATE note SET requested_end=COALESCE(requested_end,?) WHERE id=? AND last IS NULL", {e, n});
 }
+QString Store::saveUnlocatedClip(const QString& recording, qint64 start, qint64 end) {
+    const auto n = id();
+    auto q = sql("INSERT INTO note(id,recording,kind,location,first,last) "
+                 "SELECT ?,id,'clip',?,?,? FROM recording WHERE id=? AND closed=0 AND file_id<>'' "
+                 "AND ?>?",
+                 {n, QStringLiteral("未取得原文位置"), start, end, recording, end, start});
+    require(q.numRowsAffected() == 1, "无法保存这段录音");
+    return n;
+}
 void Store::finish(const QString& n, qint64 e) {
     sql("UPDATE note SET last=MIN(COALESCE(requested_end,?),?) WHERE id=? AND last IS NULL", {e, e, n});
     sql("DELETE FROM note WHERE id=? AND last<=first", {n});
@@ -209,6 +220,7 @@ QStringList Store::documents() const {
 QList<DocumentGroup> Store::documentGroups() const {
     QList<DocumentGroup> groups;
     QHash<QString, QString> live;
+    QHash<QString, QSet<QString>> seen;
     auto q = sql("SELECT document,file_id,MIN(rowid) FROM recording WHERE EXISTS(SELECT 1 FROM note "
                  "WHERE recording=recording.id) GROUP BY document,file_id ORDER BY MAX(rowid) DESC");
     while (q.next()) {
@@ -216,11 +228,16 @@ QList<DocumentGroup> Store::documentGroups() const {
         if (!live.contains(path)) {
             auto identity = fileIdentity(path);
             live.insert(path, identity);
-            if (!identity.isEmpty())
+            if (!identity.isEmpty() && !seen[path.toCaseFolded()].contains(identity)) {
                 groups.push_back({path, identity, 0, true});
+                seen[path.toCaseFolded()].insert(identity);
+            }
         }
-        if (saved.isEmpty() || saved != live.value(path))
+        if (saved.isEmpty() ||
+            (saved != live.value(path) && !seen[path.toCaseFolded()].contains(saved))) {
             groups.push_back({path, saved, q.value(2).toLongLong(), false});
+            seen[path.toCaseFolded()].insert(saved);
+        }
     }
     return groups;
 }
@@ -234,6 +251,7 @@ QList<Note> Store::groupItems(const QString& doc, const QString& fileId, bool tr
     auto q = sql(
         "SELECT n.id,n.recording,r.document,n.kind,n.location,n.quote,CASE WHEN r.file_id<>'' AND "
         "(n.epoch=? OR (n.host='PDF' AND (n.token GLOB 'pdf1/*/*/*/*' OR n.token GLOB 'pdf1r/*/*/*')) "
+        "OR (n.host='SumatraPDF' AND n.token GLOB 'sum1/*/*') "
         "OR "
         "(n.host IN ('Microsoft Word','Microsoft Excel','Microsoft PowerPoint') AND n.token GLOB "
         "'of2.*') OR "
@@ -242,17 +260,22 @@ QList<Note> Store::groupItems(const QString& doc, const QString& fileId, bool tr
         "(n.host='VS Code' AND n.token GLOB 'vsc.*:*')) THEN n.token END,"
         "(SELECT raw FROM transcript WHERE note=n.id ORDER BY id DESC "
         "LIMIT 1),n.correction,n.first,COALESCE(n.last,-1),n.interrupted,n.host,n.source_deleted FROM "
-        "note n JOIN recording r ON r.id=n.recording WHERE r.document=? AND r.file_id=? AND n.trashed=? "
+        "note n JOIN recording r ON r.id=n.recording WHERE r.file_id=? AND (r.file_id<>'' OR "
+        "r.document=?) AND n.trashed=? "
         "ORDER BY r.rowid,n.rowid",
-        {epoch_, doc, fileId.isEmpty() ? QStringLiteral("") : fileId, trashed});
+        {epoch_, fileId.isEmpty() ? QStringLiteral("") : fileId, doc, trashed});
     QList<Note> out;
-    while (q.next())
+    while (q.next()) {
+        // The same Windows document can be reopened with different filename casing.
+        if (QString::compare(q.value(2).toString(), doc, Qt::CaseInsensitive) != 0)
+            continue;
         out.push_back(
             {q.value(0).toString(), q.value(1).toString(), q.value(2).toString(), q.value(3).toString(),
              q.value(4).toString(), q.value(5).toString(), q.value(6).toString(), q.value(7).toString(),
              q.value(8).isNull() ? QString() : q.value(8).toString(), q.value(9).toLongLong(),
              q.value(10).toLongLong(), q.value(11).toBool(), q.value(12).toString(),
              q.value(13).toBool() ? QStringLiteral("原文已删除") : QStringLiteral("创建时的位置")});
+    }
     return out;
 }
 void Store::trash(const QString& n, bool remove) {
@@ -261,8 +284,26 @@ void Store::trash(const QString& n, bool remove) {
 void Store::correct(const QString& n, const QString& value) {
     sql("UPDATE note SET correction=? WHERE id=?", {value.isNull() ? QStringLiteral("") : value, n});
 }
-void Store::addTranscript(const QString& n, const QString& value, const QString& provider) {
-    sql("INSERT INTO transcript(note,provider,raw) VALUES(?,?,?)", {n, provider, value});
+std::optional<Note> Store::transcriptionTarget(const QString& id) const {
+    auto q = sql("SELECT recording,kind,location,first,last FROM note "
+                 "WHERE id=? AND trashed=0 AND last>first",
+                 {id});
+    if (!q.next())
+        return {};
+    Note note;
+    note.id = id;
+    note.recording = q.value(0).toString();
+    note.kind = q.value(1).toString();
+    note.location = q.value(2).toString();
+    note.start = q.value(3).toLongLong();
+    note.end = q.value(4).toLongLong();
+    return note;
+}
+bool Store::addTranscript(const QString& n, const QString& value, const QString& provider) {
+    auto q = sql("INSERT INTO transcript(note,provider,raw) SELECT id,?,? FROM note "
+                 "WHERE id=? AND trashed=0 AND last>first",
+                 {provider, value.isNull() ? QStringLiteral("") : value, n});
+    return q.numRowsAffected() == 1;
 }
 void Store::rebind(const QString& n, const QString& loc, const QString& quote, const QString& token,
                    const QString& host) {

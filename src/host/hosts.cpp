@@ -476,6 +476,10 @@ Selection visualStudio(HWND h) {
 #include "bridged.inc"
 #include "office_marks.inc"
 } // namespace
+std::wstring fileContentDigest(const std::wstring& path) {
+    const auto stamp = savedFileStamp(path);
+    return stamp.size() >= 64 ? stamp.substr(stamp.size() - 64) : std::wstring();
+}
 wstring documentPath(HWND target) {
     if (!target || !IsWindow(target) || GetAncestor(target, GA_ROOT) != target ||
         !IsWindowEnabled(target))

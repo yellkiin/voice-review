@@ -55,6 +55,7 @@ void ServiceJobs::run(QString action,
             if (cancel.stop_requested())
                 throw std::runtime_error("任务已取消");
             std::unique_ptr<QTemporaryDir> exportStage;
+            std::unique_ptr<QTemporaryDir> installStage;
             QString exportTarget;
             if (action == "Export") {
                 exportTarget = data.value("directory").toString();
@@ -70,6 +71,16 @@ void ServiceJobs::run(QString action,
                 if (!exportStage->isValid())
                     throw std::runtime_error("无法创建临时报告目录。");
                 data["directory"] = exportStage->filePath("report");
+            } else if (action == "InstallLocal") {
+                const QString localData = qEnvironmentVariable("LOCALAPPDATA");
+                QDir cache(QDir(localData).filePath("VoiceReview/whisper"));
+                if (localData.isEmpty() || !cache.mkpath("."))
+                    throw std::runtime_error("无法创建本地模型目录。");
+                // A cancelled PowerShell process cannot clean up its own partial download.
+                installStage = std::make_unique<QTemporaryDir>(cache.filePath("install-XXXXXX"));
+                if (!installStage->isValid())
+                    throw std::runtime_error("无法创建模型下载目录。");
+                data["installStage"] = QFileInfo(installStage->path()).fileName();
             }
             QFile in(temp.filePath("request.json"));
             if (!in.open(QIODevice::WriteOnly))

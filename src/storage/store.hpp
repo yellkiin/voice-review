@@ -28,6 +28,7 @@ class Store {
     QString addClip(const QString& recording, const QString& document, const QString& location,
                     const QString& quote, const QString& token, qint64 start, const QString& host = {});
     QString addGlobal(const QString& recording, qint64 start);
+    QString saveUnlocatedClip(const QString& recording, qint64 start, qint64 end);
     void requestEnd(const QString& note, qint64 end);
     void finish(const QString& note, qint64 end);
     void closeRecording(const QString& recording, qint64 end);
@@ -41,7 +42,8 @@ class Store {
     static QString fileIdentity(const QString& path);
     QStringList documents() const;
     void correct(const QString& id, const QString& value);
-    void addTranscript(const QString& id, const QString& value, const QString& provider);
+    std::optional<Note> transcriptionTarget(const QString& id) const;
+    bool addTranscript(const QString& id, const QString& value, const QString& provider);
     void trash(const QString& id, bool remove);
     void rebind(const QString& id, const QString& location, const QString& quote, const QString& token,
                 const QString& host);

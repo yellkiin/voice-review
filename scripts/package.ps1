@@ -56,7 +56,7 @@ try {
     if ([IO.File]::Exists((Join-Path $root 'LICENSE'))) {
         Copy-PackageFile (Join-Path $root 'LICENSE') 'LICENSE'
     }
-    foreach ($doc in 'docs/user/快速上手.md','docs/user/使用教程.md','docs/host-acceptance.md','docs/performance.md','docs/acceptance.md','docs/images/sidebar.png','docs/images/reading-toolbar.png','docs/images/settings.png','docs/images/guide.png',
+    foreach ($doc in 'docs/user/快速上手.md','docs/user/使用教程.md','docs/host-acceptance.md','docs/performance.md','docs/acceptance.md','docs/offline-asr.md','docs/images/sidebar.png','docs/images/reading-toolbar.png','docs/images/settings.png','docs/images/guide.png',
         'docs/superpowers/specs/2026-11-23-语音批注设计方案.md','docs/superpowers/plans/2026-11-23-语音批注实施计划.md') {
         Copy-PackageFile (Join-Path $root $doc) $doc
     }

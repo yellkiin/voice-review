@@ -119,16 +119,24 @@ SettingsDialog::SettingsDialog(QSettings& preferences, SettingsActions actions, 
     provider_ =
         choices(preferences_, "provider", {{"本地 Whisper", "local"}, {"DeepSeek 云端", "deepseek"}});
     field(speech, "默认识别引擎", provider_);
-    hint(speech, "点击「转文字」时预选这个引擎，也可为单条录音临时切换。");
+    hint(speech, "转写前可以为本次选中的录音更换引擎。");
     speech->addSpacing(5);
-    model_ = choices(preferences_, "model", {{"base · 轻量", "base"}, {"small · 较大", "small"}});
+    model_ = choices(preferences_, "model",
+                     {{"Base · 轻量", "base"},
+                      {"Small · 标准", "small"},
+                      {"Turbo · 精细识别", "large-v3-turbo-q5_0"}});
     auto* install = action("installModel", "安装所选模型");
     field(speech, "离线模型", model_)->addWidget(install);
     auto* modelHint = hint(speech, {});
     auto explainModel = [this, modelHint] {
-        modelHint->setText(model_->currentData() == "small"
-                               ? "small 模型约 465 MiB，算力需求高于 base。下载后可离线转写。"
-                               : "base 模型约 141 MiB，下载后可离线转写，适合首次使用。");
+        const auto model = model_->currentData().toString();
+        if (model == "large-v3-turbo-q5_0")
+            modelHint->setText("Whisper large-v3-turbo 量化版，下载约 547 "
+                               "MiB。适合尝试中文和中英混合批注，使用 CPU 转写时需要更多内存和时间。");
+        else if (model == "small")
+            modelHint->setText("Small 下载约 465 MiB，转写时使用的算力高于 Base。");
+        else
+            modelHint->setText("Base 下载约 141 MiB，适合首次使用和配置较低的电脑。");
     };
     explainModel();
     connect(model_, &QComboBox::currentIndexChanged, this, explainModel);

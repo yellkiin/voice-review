@@ -1,11 +1,24 @@
 #include "reader.hpp"
+#include "storage/store.hpp"
 #include <fpdf_text.h>
+#include <fpdf_annot.h>
+#include <fpdf_save.h>
 #include <fpdfview.h>
 #include <QApplication>
 #include <QClipboard>
 #include <QCryptographicHash>
 #include <QDir>
 #include <QFileInfo>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QMap>
+#include <QProcess>
+#include <QSaveFile>
+#include <QSettings>
+#include <QStandardPaths>
+#include <QElapsedTimer>
+#include <QThread>
+#include <mutex>
 #include <QHBoxLayout>
 #include <QImage>
 #include <QLabel>
@@ -24,6 +37,17 @@
 #include <stdexcept>
 
 namespace {
+std::mutex& pdfiumLock() {
+    static std::mutex lock;
+    return lock;
+}
+template <class Fn> struct PdfCall {
+    Fn fn;
+    template <class... A> auto operator()(A&&... args) const {
+        std::lock_guard guard(pdfiumLock());
+        return fn(std::forward<A>(args)...);
+    }
+};
 // Resolve PDFium only when opening the first PDF.
 struct PdfApi {
     QLibrary library{QCoreApplication::applicationDirPath() + "/pdfium.dll"};
@@ -33,7 +57,10 @@ struct PdfApi {
             throw std::runtime_error("无法加载 PDF 阅读组件 pdfium.dll，请从完整发布包启动。");
         return reinterpret_cast<T>(function);
     }
-#define PDF_API(name) decltype(&::name) name = load<decltype(&::name)>(#name)
+#define PDF_API(name)                                                                                   \
+    PdfCall<decltype(&::name)> name {                                                                   \
+        load<decltype(&::name)>(#name)                                                                  \
+    }
     PDF_API(FPDF_InitLibrary);
     PDF_API(FPDF_DestroyLibrary);
     PDF_API(FPDF_LoadMemDocument64);
@@ -45,6 +72,21 @@ struct PdfApi {
     PDF_API(FPDF_GetPageHeightF);
     PDF_API(FPDF_DeviceToPage);
     PDF_API(FPDF_PageToDevice);
+    PDF_API(FPDFPage_GetAnnotCount);
+    PDF_API(FPDFPage_GetAnnot);
+    PDF_API(FPDFPage_CloseAnnot);
+    PDF_API(FPDFAnnot_GetSubtype);
+    PDF_API(FPDFAnnot_GetStringValue);
+    PDF_API(FPDFAnnot_SetStringValue);
+    PDF_API(FPDFAnnot_GetAttachmentPoints);
+    PDF_API(FPDFAnnot_CountAttachmentPoints);
+    PDF_API(FPDFPage_RemoveAnnot);
+    PDF_API(FPDFPage_CreateAnnot);
+    PDF_API(FPDFAnnot_SetColor);
+    PDF_API(FPDFAnnot_SetRect);
+    PDF_API(FPDFAnnot_AppendAttachmentPoints);
+    PDF_API(FPDF_SaveAsCopy);
+    PDF_API(FPDFText_GetBoundedText);
     PDF_API(FPDFBitmap_CreateEx);
     PDF_API(FPDFBitmap_Destroy);
     PDF_API(FPDF_RenderPageBitmap);
@@ -83,7 +125,7 @@ struct Document {
     std::unique_ptr<void, CloseHandleDeleter> file, mapping;
     std::unique_ptr<void, Unmap> bytes;
     FPDF_DOCUMENT pdf{};
-    explicit Document(const QString& name) : path(QFileInfo(name).absoluteFilePath()) {
+    explicit Document(const QString& name, bool hash = true) : path(QFileInfo(name).absoluteFilePath()) {
         file.reset(CreateFileW(QDir::toNativeSeparators(path).toStdWString().c_str(), GENERIC_READ,
                                FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
                                FILE_ATTRIBUTE_NORMAL, nullptr));
@@ -96,8 +138,9 @@ struct Document {
         if (!bytes)
             throw std::runtime_error("无法读取 PDF 内容。");
         const auto content = QByteArrayView(static_cast<const char*>(bytes.get()), size.QuadPart);
-        digest =
-            QString::fromLatin1(QCryptographicHash::hash(content, QCryptographicHash::Sha256).toHex());
+        if (hash)
+            digest = QString::fromLatin1(
+                QCryptographicHash::hash(content, QCryptographicHash::Sha256).toHex());
         pdf = api().FPDF_LoadMemDocument64(bytes.get(), content.size(), nullptr);
         if (!pdf)
             throw std::runtime_error("无法打开 PDF。加密文件请先导出可阅读的副本。");
@@ -151,6 +194,8 @@ struct Page {
     }
 };
 
+using Quads = QMap<int, QList<FS_QUADPOINTSF>>;
+Quads annotationQuads(const voice::Selection& note, const QString& digest, FPDF_DOCUMENT doc);
 class PageCanvas final : public QWidget {
   public:
     Document doc;
@@ -165,6 +210,7 @@ class PageCanvas final : public QWidget {
     QImage raster;
     double zoom = 1.5;
     int pressed = -1;
+    std::optional<voice::Selection> sumatraSelection;
 
     explicit PageCanvas(const QString& path, QWidget* parent) : QWidget(parent), doc(path) {
         setObjectName("pdfPageCanvas");
@@ -178,6 +224,7 @@ class PageCanvas final : public QWidget {
         render();
     }
     void clearSelection() {
+        sumatraSelection.reset();
         chosen.reset();
         chosenRegion.reset();
         corner.reset();
@@ -213,7 +260,7 @@ class PageCanvas final : public QWidget {
                 .compare(doc.path, Qt::CaseInsensitive))
             return {};
         auto fields = QString::fromStdWString(anchor.token).split('/');
-        if (fields.size() < 4 || fields[1] != doc.digest)
+        if (fields.size() < 3 || fields[1] != doc.digest)
             return {};
         return fields;
     }
@@ -279,6 +326,14 @@ class PageCanvas final : public QWidget {
     void rebuildMarks() {
         marks.clear();
         for (const auto& anchor : anchors) {
+            if (anchor.token.starts_with(L"sum1/")) {
+                if (tokenFields(anchor).isEmpty())
+                    continue;
+                auto native = annotationQuads(anchor, doc.digest, doc.pdf);
+                for (auto q : native.value(page->index))
+                    marks.append(nativeBox(q));
+                continue;
+            }
             if (anchor.token.starts_with(L"pdf1r/")) {
                 auto region = regionFor(anchor);
                 if (region && region->page == page->index)
@@ -293,6 +348,8 @@ class PageCanvas final : public QWidget {
         update();
     }
     std::optional<voice::Selection> selection() const {
+        if (sumatraSelection)
+            return sumatraSelection;
         if (chosenRegion) {
             const auto& region = *chosenRegion;
             const auto box = region.box;
@@ -319,6 +376,11 @@ class PageCanvas final : public QWidget {
             QString("pdf1/%1/%2/%3/%4").arg(doc.digest).arg(range.page).arg(range.first).arg(range.last);
         return voice::Selection{doc.path.toStdWString(), L"PDF", location.toStdWString(),
                                 text.toStdWString(), token.toStdWString()};
+    }
+    QRect nativeBox(const FS_QUADPOINTSF& q) const {
+        QPolygon polygon;
+        polygon << point(q.x1, q.y1) << point(q.x2, q.y2) << point(q.x3, q.y3) << point(q.x4, q.y4);
+        return polygon.boundingRect();
     }
     int hit(QPoint pos, bool dragging = false) const {
         if (!page->text || (!dragging && !rect().contains(pos)))
@@ -593,6 +655,25 @@ void PdfReader::setHighlights(const QList<voice::Selection>& anchors) {
 }
 bool PdfReader::reveal(const voice::Selection& anchor) {
     auto canvas = data_->canvas;
+    if (anchor.token.starts_with(L"sum1/")) {
+        if (canvas->tokenFields(anchor).isEmpty())
+            return false;
+        const auto quads = annotationQuads(anchor, canvas->doc.digest, canvas->doc.pdf);
+        if (quads.isEmpty())
+            return false;
+        const auto n = quads.firstKey();
+        data_->number->setValue(n + 1);
+        if (canvas->page->index != n)
+            return false;
+        canvas->clearSelection();
+        canvas->sumatraSelection = anchor;
+        const auto center = canvas->nativeBox(quads.first().first()).center();
+        data_->scroll->ensureVisible(center.x(), center.y(), 32, 32);
+        canvas->update();
+        if (onSelectionChanged)
+            onSelectionChanged();
+        return true;
+    }
     if (anchor.token.starts_with(L"pdf1r/")) {
         auto region = canvas->regionFor(anchor);
         if (!region)
@@ -652,3 +733,5 @@ bool PdfReader::event(QEvent* event) {
     }
     return result;
 }
+
+#include "sumatra.inc"

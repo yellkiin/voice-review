@@ -10,6 +10,7 @@
 #include <cstdio>
 int main(int argc, char** argv) {
     QApplication app(argc, argv);
+    app.setQuitOnLastWindowClosed(false);
     app.setOrganizationName("VoiceReview");
     app.setApplicationName("VoiceReview");
     QCommandLineParser parser;
@@ -26,6 +27,10 @@ int main(int argc, char** argv) {
         return 2;
     QLockFile lock(project + "/writer.lock");
     if (!lock.tryLock(0)) {
+        qint64 owner = 0;
+        if (!parser.isSet("smoke") && parser.positionalArguments().isEmpty() &&
+            lock.getLockInfo(&owner, nullptr, nullptr) && Sidebar::restoreInstance(owner))
+            return 0;
         if (!parser.isSet("smoke"))
             QMessageBox::information(nullptr, "语音批注", "这个批注库已经打开。");
         return 3;
@@ -48,7 +53,7 @@ int main(int argc, char** argv) {
         Sidebar win(project);
         win.show();
         if (!parser.positionalArguments().isEmpty())
-            win.openFile(parser.positionalArguments().front());
+            win.openFile(parser.positionalArguments().front(), parser.isSet("smoke"));
         if (parser.isSet("smoke"))
             QTimer::singleShot(600, &app, &QCoreApplication::quit);
         return app.exec();

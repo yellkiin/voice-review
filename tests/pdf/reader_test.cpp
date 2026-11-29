@@ -15,6 +15,8 @@
 #include <QTemporaryDir>
 #include <QTextDocumentFragment>
 #include <QThread>
+#include <QSemaphore>
+#include <QThreadPool>
 #include <QWheelEvent>
 #include <cmath>
 #include <cstdio>
@@ -228,7 +230,7 @@ void closeSource(const QString& path, const QString& project) {
         store.closeRecording(rec, 16);
     }
     Sidebar sidebar(project);
-    sidebar.openFile(path);
+    sidebar.openFile(path, true);
     auto* global = sidebar.findChild<QPushButton*>("compactGlobal");
     auto* clip = sidebar.findChild<QPushButton*>("compactClip");
     require(global->isEnabled() && clip->isEnabled(), "PDF opens with both recording actions available");
@@ -237,6 +239,112 @@ void closeSource(const QString& path, const QString& project) {
     require(!global->isEnabled() && !clip->isEnabled(), "closing PDF disables both recording actions");
     require(sidebar.findChild<QListWidget*>()->count() == 1,
             "saved notes stay accessible after closing PDF");
+}
+void pendingMicrophone(const QString& path, const QString& project) {
+    // Keep real HWNDs for the sidebar, but leave the interactive desktop alone.
+    class HiddenFixture final : public QObject {
+        bool eventFilter(QObject* obj, QEvent* e) override {
+            if (e->type() == QEvent::Polish)
+                if (auto* w = qobject_cast<QWidget*>(obj); w && w->isWindow())
+                    w->setAttribute(Qt::WA_DontShowOnScreen);
+            return false;
+        }
+    } hidden;
+    qApp->installEventFilter(&hidden);
+    QCoreApplication::setOrganizationName("VoiceReviewFixture");
+    QCoreApplication::setApplicationName("PendingStop");
+    QSettings::setDefaultFormat(QSettings::IniFormat);
+    QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, project);
+    Store db(project);
+    Sidebar panel(project);
+    panel.show();
+    panel.openFile(path, true);
+    auto* reader = activePdf(path);
+    auto* page = reader->findChild<QWidget*>("pdfPageCanvas");
+    auto* clip = panel.findChild<QPushButton*>("compactClip");
+    auto* hide = panel.findChild<QPushButton*>("hideToTray");
+    auto* restore = panel.findChild<QAction*>("restoreSidebar");
+    QAction* stop = nullptr;
+    for (auto* action : panel.findChildren<QAction*>())
+        if (action->text() == "结束录音")
+            stop = action;
+    require(page && clip && hide && stop && restore, "missing recording fixture controls");
+    auto* pool = QThreadPool::globalInstance();
+    pool->setMaxThreadCount(1);
+    for (int pass = 0; pass < 2; ++pass) {
+        const auto x = page->width() / 250., y = page->height() / 200.;
+        if (pass == 0)
+            drag(page, {35 * x, 85 * y}, {89 * x, 85 * y});
+        else
+            drag(page, {10 * x, 8 * y}, {10 * x, 8 * y});
+        require(pass == 0 ? reader->selection().has_value() : !reader->selection(),
+                "fixture PDF selection");
+        const auto original = reader->selection();
+        spin(250);
+        QSemaphore gate;
+        pool->start([&] { gate.acquire(); });
+        clip->click();
+        QThread::msleep(360);
+        hide->click();
+        bool deferredExit = true;
+        if (pass == 0)
+            stop->trigger();
+        else
+            deferredExit = !panel.close();
+        const auto saved = db.items(path);
+        const bool stored = saved.size() == pass + 1 && saved.back().end > saved.back().start &&
+                            saved.back().location == "未取得原文位置";
+        gate.release();
+        pool->waitForDone();
+        spin(250);
+        require(deferredExit, "explicit exit did not wait for the pending anchor");
+        require(stored, "explicit stop discarded a pending selected recording");
+        const auto rows = db.items(path);
+        require(rows.size() == saved.size() && rows.back().id == saved.back().id &&
+                    rows.back().end == saved.back().end &&
+                    voice::readableSamples(db.audioDir(rows.back().recording).toStdWString()) >=
+                        rows.back().end,
+                "pending audio changed length while waiting for the host");
+        if (pass == 0) {
+            require(rows.back().token.toStdWString() == original->token && rows.back().quote == "repeat",
+                    "pending note did not attach to the exact selection");
+            restore->trigger();
+        } else
+            require(rows.back().token.isEmpty() && rows.back().location == "未取得原文位置",
+                    "missing selection acquired an unrelated anchor");
+        std::printf("PASS pending %s -> %s: [%lld,%lld)\n", pass ? "exit" : "tray stop",
+                    pass ? "unlocated" : "exact PDF range", rows.back().start, rows.back().end);
+    }
+}
+void cancelledGlobal(const QString& doc, const QString& project) {
+    // The caller owns an open editor window showing this disposable native document.
+    Sidebar panel(project);
+    panel.openFile(doc);
+    auto* global = panel.findChild<QPushButton*>("compactGlobal");
+    QElapsedTimer timer;
+    timer.start();
+    while (!global->isEnabled() && timer.elapsed() < 12000)
+        spin(30);
+    require(global->isEnabled(), "native editor fixture did not bind");
+    spin(300);
+    auto* pool = QThreadPool::globalInstance();
+    pool->setMaxThreadCount(1);
+    QSemaphore gate;
+    pool->start([&] { gate.acquire(); });
+    global->click();
+    const bool pending = !global->isEnabled();
+    panel.findChild<QPushButton*>("hideToTray")->click();
+    for (auto* action : panel.findChildren<QAction*>())
+        if (action->text() == "结束录音")
+            action->trigger();
+    const bool cancelled = global->isEnabled();
+    gate.release();
+    pool->waitForDone();
+    spin(300);
+    require(pending && cancelled && !global->property("recording").toBool() &&
+                Store(project).items(doc).isEmpty(),
+            "a cancelled document check started recording in the tray");
+    std::puts("PASS tray stop invalidates a pending native global start");
 }
 void liveMicrophone(const QString& path, const QString& project, const QString& toolbarImage) {
     // Opt-in only. Both tracks use disposable files and the application's normal recording backend.
@@ -248,7 +356,7 @@ void liveMicrophone(const QString& path, const QString& project, const QString& 
     {
         Sidebar sidebar(project);
         sidebar.show();
-        sidebar.openFile(path);
+        sidebar.openFile(path, true);
         auto* reader = activePdf(path);
         auto* page = reader->findChild<QWidget*>("pdfPageCanvas");
         auto* solo = sidebar.findChild<QPushButton*>("compactClip");
@@ -339,7 +447,7 @@ void liveMicrophone(const QString& path, const QString& project, const QString& 
             "recording anchored to a physical scan page without OCR");
     {
         Sidebar reopened(project);
-        reopened.openFile(path);
+        reopened.openFile(path, true);
         auto* reader = activePdf(path);
         auto* page = reader->findChild<QWidget*>("pdfPageCanvas");
         require(yellowPixels(page, true) > 30 && yellowPixels(page, false) > 30,
@@ -405,6 +513,14 @@ int main(int argc, char** argv) {
         QTemporaryDir dir;
         const QString path = dir.filePath("重复原句.pdf");
         writePdf(path);
+        if (app.arguments().contains("--pending-microphone")) {
+            pendingMicrophone(path, dir.filePath("pending"));
+            return 0;
+        }
+        if (app.arguments().value(1) == "--pending-global" && app.arguments().size() == 3) {
+            cancelledGlobal(app.arguments().at(2), dir.filePath("global"));
+            return 0;
+        }
         if (app.arguments().contains("--microphone")) {
             QString image;
             for (const QString& arg : app.arguments())
@@ -516,6 +632,16 @@ int main(int argc, char** argv) {
             require(!reader.reveal(wrong), "quote mismatch cannot select different text");
             require(reader.reveal(area) && reader.selection()->token == area.token,
                     "reopen an exact region on a scan");
+            auto native = saved;
+            const auto parts = QString::fromStdWString(saved.token).split('/');
+            const auto quads =
+                QByteArray("[[0,30,122,95,122,30,108,95,108]]")
+                    .toBase64(QByteArray::Base64UrlEncoding | QByteArray::OmitTrailingEquals);
+            native.token = ("sum1/" + parts[1] + "/" + QString::fromLatin1(quads)).toStdWString();
+            native.host = L"SumatraPDF";
+            reader.setHighlights({native});
+            require(reader.reveal(native) && reader.selection()->token == native.token,
+                    "a stored native Sumatra mark works in the compatibility reader");
         }
         writePdf(path, true);
         PdfReader changed(path);

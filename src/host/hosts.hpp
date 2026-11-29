@@ -16,6 +16,7 @@ struct Selection {
 Selection captureSelection(HWND target);
 // Saved file displayed by this native window, including a plain caret. Unsupported hosts return {}.
 std::wstring documentPath(HWND target);
+std::wstring fileContentDigest(const std::wstring& path);
 // Read-only. True only if the exact live target is already selected.
 bool revealVerified(HWND target, const Selection& original) noexcept;
 // User-initiated candidate navigation. The public VS Code API has no atomic

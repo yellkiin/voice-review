@@ -3,7 +3,7 @@
 #include "audio/stream.hpp"
 #include <QApplication>
 #include <QFile>
-#include <QInputDialog>
+#include <QDialog>
 #include <QListWidget>
 #include <QPushButton>
 #include <QSemaphore>
@@ -56,11 +56,16 @@ int main(int argc, char** argv) {
     check(matchesDocumentWindow(wanted, "report - Word", "C:/A/report.md") &&
               matchesDocumentWindow(wanted, "report.md - Notepad", {}),
           "native path or global-only title failed to identify the requested file");
-    if (!edit || !list || list->count() != 2)
+    if (!edit || !list || list->count() != 2) {
+        std::fprintf(stderr, "FAIL failed to load both fixture notes (count %d)\n",
+                     list ? list->count() : -1);
         return 1;
+    }
     auto* copy = action("原稿复制到修订稿");
-    if (!copy)
+    if (!copy) {
+        std::fprintf(stderr, "FAIL missing transcript copy action\n");
         return 1;
+    }
     list->setCurrentRow(1);
     copy->trigger();
     check(edit->toPlainText() == "第二条", "copying a missing transcript erased the revision");
@@ -76,7 +81,7 @@ int main(int argc, char** argv) {
         if (b->text() != "转文字")
             continue;
         QTimer::singleShot(0, [] {
-            if (auto* dialog = qobject_cast<QInputDialog*>(QApplication::activeModalWidget()))
+            if (auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget()))
                 dialog->accept();
         });
         b->click();
@@ -102,8 +107,10 @@ int main(int argc, char** argv) {
     for (auto* b : panel.findChildren<QPushButton*>())
         if (b->text() == "回听")
             playback = b;
-    if (!playback)
+    if (!playback) {
+        std::fprintf(stderr, "FAIL missing playback action\n");
         return 1;
+    }
     voice::ChunkWriter writer(store.audioDir(first).toStdWString());
     writer.append(std::vector<qint16>(20, 0));
     writer.seal();

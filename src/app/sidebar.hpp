@@ -4,6 +4,7 @@
 #include <QSystemTrayIcon>
 #include <QSettings>
 #include <QPointer>
+#include <QHash>
 #include <optional>
 #include <memory>
 #include "store.hpp"
@@ -15,10 +16,12 @@ class QComboBox;
 class QLabel;
 class QPushButton;
 class QListWidget;
+class QListWidgetItem;
 class QTextEdit;
 class QToolButton;
 class QMenu;
 class PdfReader;
+class SumatraReview;
 class SettingsDialog;
 class GuideDialog;
 namespace voice {
@@ -28,7 +31,9 @@ class Sidebar : public QWidget {
   public:
     explicit Sidebar(QString project);
     ~Sidebar() override;
-    void openFile(const QString& path);
+    void openFile(const QString& path, bool compatibilityPdf = false);
+    void setVisible(bool visible) override;
+    static bool restoreInstance(qint64 processId);
 
   protected:
     bool nativeEvent(const QByteArray&, void*, qintptr*) override;
@@ -43,11 +48,16 @@ class Sidebar : public QWidget {
     QString documentId_;
     bool sourceBound_ = false;
     bool checkingGlobal_ = false;
+    quint64 globalRequest_ = 0;
     bool checkingOpen_ = false;
+    bool hiddenToTray_ = false, exitingAfterJob_ = false;
+    QTimer exitTimer_;
     HWND host_{};
     std::unique_ptr<Follower> follower_;
     std::unique_ptr<voice::HostHighlights> highlights_;
     QPointer<PdfReader> pdf_;
+    std::shared_ptr<SumatraReview> sumatra_;
+    QTimer sumatraSync_;
     QPointer<GuideDialog> guide_;
     std::optional<voice::Selection> frozen_;
     bool codeSetupAttempted_ = false, codeSetupRunning_ = false, waitingForCode_ = false;
@@ -55,6 +65,7 @@ class Sidebar : public QWidget {
     bool busyCapture_ = false, captureAgain_ = false, pendingClip_ = false, editingView_ = false,
          working_ = false, trash_ = false, preparingPlayback_ = false;
     qint64 start_ = 0, stopAt_ = -1;
+    QString stoppedClip_;
     QTimer selectionTimer_, clock_, openTimer_, gestureTimer_;
     QTimer playbackEnd_;
     std::stop_source playbackCancel_;
@@ -65,11 +76,14 @@ class Sidebar : public QWidget {
     QWidget *body_ = nullptr, *rail_ = nullptr;
     QLabel *file_, *selection_, *status_, *time_, *raw_, *quote_;
     QComboBox* docs_;
-    QPushButton *global_, *local_, *play_, *asr_, *compactGlobal_, *compactClip_;
+    QPushButton *global_, *local_, *play_, *asr_, *asrAll_, *compactGlobal_, *compactClip_;
     QLabel *compactStatus_, *compactTime_;
     QListWidget* list_;
+    QHash<QString, QListWidgetItem*> displayedNotes_;
     QTextEdit* correction_;
     QAction* copyTranscript_;
+    QPushButton *locateButton_, *exportButton_, *resumeDocument_;
+    QLabel* emptyList_;
     QSystemTrayIcon* tray_;
     QMenu* menu_;
     QSettings settings_;
@@ -78,6 +92,8 @@ class Sidebar : public QWidget {
     bool shortcutRegistered_ = false;
     unsigned shortcutMods_{}, shortcutKey_{};
     void buildUi();
+    void hideToTray();
+    void restoreSidebar();
     void showHelp(const QString& topic = {}, QWidget* owner = nullptr);
     void applyTheme();
     void syncToolbar();
@@ -88,7 +104,8 @@ class Sidebar : public QWidget {
     void status(QString, bool playback = false);
     void display();
     void bind(HWND);
-    std::function<std::optional<voice::Selection>()> selectionReader(HWND, bool identifyDocument);
+    std::function<std::optional<voice::Selection>()> selectionReader(HWND, bool identifyDocument,
+                                                                     bool forClip);
     void syncHighlights();
     void foreground(HWND);
     void requestSelection(bool forClip = false);
@@ -100,13 +117,24 @@ class Sidebar : public QWidget {
     void accepted(const voice::Selection&);
     void endClip();
     void finishRecording();
-    void abandonPending();
+    void savePendingEnd(qint64 end);
+    bool abandonPending();
     void closeSource();
     void tick();
     void chooseWindow();
     void chooseFile();
     void exportNotes();
-    void transcribe();
+    struct TranscriptionBatch {
+        QStringList notes, failures;
+        QString provider, model, documentName;
+        int started = 0, saved = 0, skipped = 0;
+        bool cancelled = false;
+    };
+    std::optional<TranscriptionBatch> batch_;
+    void transcribe(bool wholeDocument, bool chooseOptions = false);
+    void nextTranscription();
+    void updateTranscriptionButtons();
+    void cancelBackground();
     void play();
     void stopPlayback();
     void changeNote(bool restore);

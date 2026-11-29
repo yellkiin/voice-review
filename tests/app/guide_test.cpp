@@ -48,7 +48,8 @@ int main(int argc, char** argv) {
         for (const auto* option : {"麦克风输入", "选区批注快捷键", "默认识别引擎", "离线模型",
                                    "安装所选模型", "设置 API Key", "安装 VS Code 适配", "复制连接命令",
                                    "WASAPI", "Whisper", "框选区域", "重新绑定当前选区", "回收站",
-                                   "音频", "查看历次转写"})
+                                   "音频", "查看历次转写", "系统托盘", "全部转写", "SumatraPDF", "Turbo",
+                                   "打开批注库文件夹"})
             check(all.contains(option), option);
         search->setText("WASAPI");
         check(text->textCursor().selectedText() == "WASAPI", "Search must reveal the matching option");

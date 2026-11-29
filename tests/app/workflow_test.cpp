@@ -109,6 +109,47 @@ int main(int argc, char** argv) {
     try {
         QTemporaryDir project;
         check(project.isValid(), project.errorString());
+        if (app.arguments().contains("--cancel-model")) {
+            // Opt-in real download. Point the child service at an isolated Windows model cache.
+            qputenv("LOCALAPPDATA", QFile::encodeName(project.path()));
+            const QDir cache(project.filePath("VoiceReview/whisper"));
+            check(cache.mkpath("install-other"), "Cannot seed unrelated install directory");
+            QWidget owner;
+            ServiceJobs jobs(&owner, project.path());
+            QEventLoop loop;
+            QTimer poll, timeout;
+            timeout.setSingleShot(true);
+            bool downloading = false, ok = true;
+            QString result;
+            QObject::connect(&poll, &QTimer::timeout, [&] {
+                QDirIterator files(cache.path(), {"model.bin"}, QDir::Files,
+                                   QDirIterator::Subdirectories);
+                if (files.hasNext()) {
+                    downloading = true;
+                    poll.stop();
+                    jobs.cancel();
+                }
+            });
+            QObject::connect(&timeout, &QTimer::timeout, [&] { jobs.cancel(); });
+            jobs.settings("InstallLocal", "large-v3-turbo-q5_0",
+                          [&](bool success, const QString& message) {
+                              ok = success;
+                              result = message;
+                              loop.quit();
+                          });
+            poll.start(10);
+            timeout.start(240000);
+            loop.exec();
+            check(downloading && !ok && result.contains("取消"),
+                  "Did not cancel a real model download: " + result);
+            check(cache.entryList({"install-*"}, QDir::Dirs | QDir::Hidden) ==
+                          QStringList{"install-other"} &&
+                      !cache.exists("ggml-large-v3-turbo-q5_0.bin"),
+                  "Partial weights survived cancellation");
+            std::puts(
+                "PASS model download in progress cancelled, unrelated staging directory preserved");
+            return 0;
+        }
         Store db(project.path());
         const QString sourceDirectory = project.filePath("synthetic-private-folder");
         check(QDir().mkpath(sourceDirectory), "Cannot create source fixture directory");

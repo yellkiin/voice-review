@@ -41,13 +41,26 @@ def window_where(predicate):
     return matches[0] if matches else None
 
 
-def control(window, action):
+def control(window, action, reader, show_sidebar):
+    if not win32gui.IsWindowVisible(window):
+        show_sidebar()
     script = Path(__file__).with_suffix(".ps1")
-    result = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-                             "-File", str(script), "-WindowId", str(window), "-Action", action],
-                            capture_output=True, timeout=11, creationflags=subprocess.CREATE_NO_WINDOW)
-    if result.returncode:
-        raise AssertionError(result.stderr.decode("utf-8", errors="replace"))
+    with subprocess.Popen(["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                           "-File", str(script), "-WindowId", str(window), "-Action", action],
+                          stderr=subprocess.PIPE, creationflags=subprocess.CREATE_NO_WINDOW) as result:
+        deadline = time.monotonic() + 11
+        while result.poll() is None:
+            if time.monotonic() > deadline:
+                result.kill()
+                raise AssertionError(f"Timeout during {action}")
+            # A focus change may hide the sidebar while the UIA client is starting.
+            if action != "start" and not win32gui.IsWindowVisible(window) and win32gui.IsWindow(reader):
+                show_sidebar()
+            time.sleep(.1)
+        if result.returncode:
+            raise AssertionError(f"visible={win32gui.IsWindowVisible(window)}, active reader="
+                                 f"{win32gui.GetForegroundWindow() == reader}: " +
+                                 result.stderr.read().decode("utf-8", errors="replace"))
 
 
 def focus_reader(window):
@@ -172,26 +185,31 @@ def run(application, directory):
             work = win32api.GetMonitorInfo(win32api.MonitorFromWindow(reader))["Work"]
             win32gui.SetWindowPos(reader, 0, work[0] + 10, work[1] + 20,
                                   (work[2] - work[0]) // 2, work[3] - work[1] - 45, win32con.SWP_NOZORDER)
+            # Wait for the private viewer's canvas before activating a newly-created frame.
+            wait_for(lambda: win32gui.FindWindowEx(reader, 0, "SUMATRA_PDF_CANVAS", None))
             focus_reader(reader)
-            control(panel, "ready")
+
+            def show_sidebar():
+                # Use the same project launch path as a reader reopening from the tray.
+                assert app.poll() is None, "The test process exited before it could be restored"
+                subprocess.run([str(application), "--project", str(project)], env=env,
+                               timeout=3, check=True)
+                wait_for(lambda: win32gui.IsWindowVisible(panel), timeout=2)
+
+            control(panel, "ready", reader, show_sidebar)
             if attempt == 0:
                 select_second(reader)
                 watchdog = threading.Timer(12, app.kill)
                 watchdog.start()
                 try:
-                    control(panel, "start")
+                    control(panel, "start", reader, show_sidebar)
                     time.sleep(0.65)
-                    if not win32gui.IsWindowVisible(panel):
-                        print("The fixture lost sidebar visibility. Restoring the isolated reader.",
-                              "Reader active:", win32gui.GetForegroundWindow() == reader, flush=True)
-                        focus_reader(reader)
-                        wait_for(lambda: win32gui.IsWindowVisible(panel), timeout=2)
-                    control(panel, "stop")
+                    control(panel, "stop", reader, show_sidebar)
                     saved = wait_for(lambda: inspect_recording(db, source), timeout=7)
                 finally:
                     watchdog.cancel()
             else:
-                control(panel, "restored")
+                control(panel, "restored", reader, show_sidebar)
                 assert inspect_recording(db, source) == saved
             check_highlights(mirror)
             assert hashlib.sha256(source.read_bytes()).digest() == digest

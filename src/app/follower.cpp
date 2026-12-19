@@ -82,12 +82,12 @@ void Follower::align(bool expand) {
     GetMonitorInfoW(MonitorFromWindow(anchor, MONITOR_DEFAULTTONEAREST), &screen);
     const auto dpi = GetDpiForWindow(anchor);
     auto scale = [dpi](int v) { return MulDiv(v, dpi ? dpi : 96, 96); };
-    const int gap = scale(6), width = scale(336);
+    const int gap = scale(6), width = scale(366);
     const auto bounds = screen.rcWork;
     bool right = host.right + gap + width <= bounds.right, left = host.left - gap - width >= bounds.left;
     bool compact =
         layout_ == Layout::Toolbar || (layout_ == Layout::Automatic && target_ && !right && !left);
-    int actualWidth = compact ? scale(274) : width;
+    int actualWidth = compact ? scale(286) : width;
     int x = !target_ ? panel.left
                      : (compact ? host.right - actualWidth - gap
                                 : (right ? host.right + gap
@@ -100,8 +100,8 @@ void Follower::align(bool expand) {
     int height =
         compact
             ? scale(72)
-            : std::min<int>({scale(680), int(bounds.bottom - y),
-                             target_ ? std::max<int>(scale(380), host.bottom - host.top) : scale(640)});
+            : std::min<int>({scale(760), int(bounds.bottom - y),
+                             target_ ? std::max<int>(scale(380), host.bottom - host.top) : scale(688)});
     if (compact_)
         compact_(compact);
     if (panel.left != x || panel.top != y || panel.right - panel.left != actualWidth ||

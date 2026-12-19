@@ -1,11 +1,11 @@
 #include "sidebar.hpp"
+#include "note_style.hpp"
 #include <QApplication>
 #include <QStandardPaths>
 #include <QDir>
 #include <QCommandLineParser>
 #include <QLockFile>
 #include <QMessageBox>
-#include <QPainter>
 #include <QStyleHints>
 #include <cstdio>
 int main(int argc, char** argv) {
@@ -35,20 +35,7 @@ int main(int argc, char** argv) {
             QMessageBox::information(nullptr, "语音批注", "这个批注库已经打开。");
         return 3;
     }
-    QPixmap glyph(64, 64);
-    glyph.fill(Qt::transparent);
-    QPainter painter(&glyph);
-    painter.setRenderHint(QPainter::Antialiasing);
-    painter.setBrush(QColor("#285CC7"));
-    painter.setPen(Qt::NoPen);
-    painter.drawRoundedRect(1, 1, 62, 62, 15, 15);
-    painter.setPen(QPen(Qt::white, 5, Qt::SolidLine, Qt::RoundCap));
-    for (int i = 0; i < 5; ++i) {
-        const int height = 8 + (2 - std::abs(2 - i)) * 9;
-        painter.drawLine(14 + i * 9, 32 - height / 2, 14 + i * 9, 32 + height / 2);
-    }
-    painter.end();
-    app.setWindowIcon(QIcon(glyph));
+    app.setWindowIcon(QIcon(reviewMark(32)));
     try {
         Sidebar win(project);
         win.show();

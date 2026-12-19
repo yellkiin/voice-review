@@ -184,6 +184,32 @@ void run(const QString& root) {
     });
     all->click();
     check(confirmedCloud && done() && history(3) == 2, "cloud bulk submission was not confirmed");
+    QSettings().setValue("provider", "local");
+    const auto draft = add(db, b, 51);
+    const auto neighbor = add(db, b, 52);
+    changeDoc(b);
+    auto* pendingFilter = panel.findChild<QPushButton*>("missingOnly");
+    pendingFilter->click();
+    check(pendingFilter->isChecked() && list->property("filtered").toBool(), "expected pending filter");
+    list->setCurrentRow(1);
+    write(root + "/hold", "");
+    QFile::remove(root + "/entered");
+    choose();
+    waitUntil([&] { return QFile::exists(root + "/entered"); });
+    panel.activateWindow();
+    edit->setFocus();
+    QApplication::processEvents();
+    check(edit->hasFocus(), "expected to continue editing during transcription");
+    edit->insertPlainText("第一句");
+    QFile::remove(root + "/hold");
+    waitUntil([&] { return !db.transcriptHistory(draft).isEmpty() && !all->text().contains("取消"); });
+    check(!pendingFilter->isChecked() && edit->hasFocus(),
+          "refinement should continue in the active draft after transcription");
+    edit->insertPlainText("第二句");
+    check(list->currentItem()->data(Qt::UserRole).toString() == draft &&
+              edit->toPlainText() == "第一句第二句" && db.items(b).last().id == neighbor &&
+              db.items(b).last().correction.isEmpty(),
+          "a completed pending-only result redirected typing into its neighbor");
 }
 
 std::vector<qint16> samplesFromWave(const QString& path) {

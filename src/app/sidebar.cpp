@@ -1,4 +1,9 @@
 #include "sidebar.hpp"
+#include "export_dialog.hpp"
+#include "playback.hpp"
+#include "note_style.hpp"
+#include <QLineEdit>
+#include <QKeyEvent>
 #include "settings.hpp"
 #include "guide.hpp"
 #include "window_document.hpp"
@@ -40,7 +45,6 @@
 #include <QPointer>
 #include <QMouseEvent>
 #include <QWindow>
-#include <mmsystem.h>
 #include <objbase.h>
 #include <stdexcept>
 #include <algorithm>
@@ -48,6 +52,7 @@
 namespace {
 constexpr wchar_t sidebarWindowProperty[] = L"VoiceReview.Sidebar.Window";
 constexpr UINT restoreMessage = WM_APP + 49;
+constexpr int globalShortcutId = 3;
 class ReviewPage final : public QWidget {
   public:
     int heightForWidth(int width) const override {
@@ -57,6 +62,14 @@ class ReviewPage final : public QWidget {
 };
 constexpr int readyToTranscribe = Qt::UserRole + 1;
 constexpr int hasTranscript = Qt::UserRole + 2;
+bool matchesFilter(const Note& note, const QListWidgetItem& item, const QString& query, bool pending) {
+    if (pending && (note.end <= note.start || !note.raw.isNull()))
+        return false;
+    return query.isEmpty() || note.quote.contains(query, Qt::CaseInsensitive) ||
+           note.raw.contains(query, Qt::CaseInsensitive) ||
+           note.correction.contains(query, Qt::CaseInsensitive) ||
+           item.text().contains(query, Qt::CaseInsensitive);
+}
 QString q(const std::wstring& s) {
     return QString::fromStdWString(s);
 }
@@ -90,27 +103,45 @@ Sidebar::Sidebar(QString project) : db_(project), jobs_(this, project) {
     setWindowTitle("语音批注");
     setWindowFlags(Qt::Tool | Qt::WindowStaysOnTopHint | Qt::FramelessWindowHint);
     setAttribute(Qt::WA_ShowWithoutActivating);
-    resize(336, 640);
+    resize(366, 688);
     buildUi();
     QFile::remove(db_.root() + "/tmp/playback.wav");
     auto recover = [this] {
+        int failed = 0, recovered = 0;
         for (const auto& r : db_.interruptedRecordings()) {
-            if (r != recording_)
+            if (r == recording_)
+                continue;
+            try {
                 db_.recover(r, voice::readableSamples(db_.audioDir(r).toStdWString()));
+                ++recovered;
+            } catch (const std::exception&) {
+                ++failed;
+            }
         }
-        for (const auto& r : db_.emptyRecordings())
-            if (r != recording_)
+        for (const auto& r : db_.emptyRecordings()) {
+            if (r == recording_)
+                continue;
+            try {
                 db_.discardEmptyRecording(r);
+            } catch (const std::exception&) {
+                ++failed;
+            }
+        }
+        if (failed)
+            status(QString("%1 条录音待恢复，可从「更多」重试").arg(failed));
+        else if (recovered)
+            status(QString("已检查 %1 条中断录音").arg(recovered));
     };
     guard(recover);
     menu_->addAction("重试恢复中断录音", this, [this, recover] {
         guard([&] {
+            status("已检查中断录音");
             recover();
             refresh();
-            status("已检查中断录音");
         });
     });
     auto handle = reinterpret_cast<HWND>(winId());
+    connect(qApp, &QGuiApplication::focusWindowChanged, this, [this] { syncGlobalShortcut(); });
     SetPropW(handle, sidebarWindowProperty, reinterpret_cast<HANDLE>(1));
     exitTimer_.setInterval(100);
     connect(&exitTimer_, &QTimer::timeout, this, [this] {
@@ -134,13 +165,6 @@ Sidebar::Sidebar(QString project) : db_(project), jobs_(this, project) {
     sumatraSync_.setSingleShot(true);
     connect(&sumatraSync_, &QTimer::timeout, this, [this] { syncHighlights(); });
     connect(&clock_, &QTimer::timeout, this, [this] { guard([this] { tick(); }); });
-    playbackEnd_.setSingleShot(true);
-    playbackEnd_.setTimerType(Qt::PreciseTimer);
-    connect(&playbackEnd_, &QTimer::timeout, this, [this] {
-        display();
-        if (showingPlaybackStatus_)
-            status("回听结束");
-    });
     clock_.setInterval(250);
     connect(&openTimer_, &QTimer::timeout, this, [this] { foreground(GetForegroundWindow()); });
     openTimer_.setInterval(250);
@@ -181,6 +205,8 @@ Sidebar::Sidebar(QString project) : db_(project), jobs_(this, project) {
     updateControls();
 }
 Sidebar::~Sidebar() {
+    if (globalShortcut_)
+        UnregisterHotKey(reinterpret_cast<HWND>(winId()), globalShortcutId);
     RemovePropW(reinterpret_cast<HWND>(winId()), sidebarWindowProperty);
     if (pdf_) {
         pdf_->onWindowChanged = {};
@@ -190,8 +216,7 @@ Sidebar::~Sidebar() {
     }
     if (shortcutRegistered_)
         UnregisterHotKey(reinterpret_cast<HWND>(winId()), shortcutId_);
-    PlaySoundW(nullptr, nullptr, 0);
-    QFile::remove(db_.root() + "/tmp/playback.wav");
+    playback_->stop();
 }
 void Sidebar::guard(std::function<void()> f) {
     try {
@@ -203,6 +228,7 @@ void Sidebar::guard(std::function<void()> f) {
 }
 void Sidebar::status(QString s, bool playback) {
     showingPlaybackStatus_ = playback;
+    status_->setVisible(!s.isEmpty());
     status_->setText(s);
     status_->setToolTip(s);
     compactStatus_->setText(compactStatus_->fontMetrics().elidedText(s, Qt::ElideRight, 202));
@@ -235,6 +261,7 @@ void Sidebar::setVisible(bool visible) {
 }
 void Sidebar::hideToTray() {
     hiddenToTray_ = true;
+    syncGlobalShortcut();
     follower_->suspend(true);
     selectionPopup_->hide();
     if (guide_)
@@ -262,6 +289,7 @@ void Sidebar::restoreSidebar() {
     follower_->align(true);
     raise();
     activateWindow();
+    syncGlobalShortcut();
     syncHighlights();
     if (!shortcutRegistered_) {
         auto issue = registerShortcut(shortcutMods_, shortcutKey_);
@@ -285,9 +313,15 @@ void Sidebar::buildUi() {
     body_ = new QWidget;
     outer->addWidget(body_);
     auto* bounds = new QVBoxLayout(body_);
-    bounds->setContentsMargins(14, 12, 14, 10);
-    bounds->setSpacing(7);
+    bounds->setContentsMargins(13, 10, 13, 10);
+    bounds->setSpacing(8);
     auto* top = new QHBoxLayout;
+    top->setSpacing(3);
+    auto* mark = new QLabel;
+    mark->setPixmap(reviewMark(26));
+    mark->setFixedSize(26, 26);
+    top->addWidget(mark);
+    top->addSpacing(4);
     auto* heading = new QLabel("语音批注");
     heading->setObjectName("heading");
     heading->installEventFilter(this);
@@ -360,10 +394,14 @@ void Sidebar::buildUi() {
     files->addWidget(docs_, 1);
     auto* open = button("打开文件", files);
     open->setObjectName("openDocument");
+    open->setToolTip("打开文件  Ctrl+O");
     connect(open, &QPushButton::clicked, this, run(&Sidebar::chooseFile));
     files->addWidget(more);
     bounds->addLayout(files);
     connect(docs_, &QComboBox::activated, this, [this](int i) {
+        if (host_ && docs_->itemData(i).toString() == document_ &&
+            docs_->itemData(i, Qt::UserRole + 1).toString() == documentId_ && IsWindow(host_))
+            return;
         if (!recording_.isEmpty()) {
             status("请先结束当前录音，再切换文档");
             loadDocumentGroups();
@@ -376,6 +414,8 @@ void Sidebar::buildUi() {
         documentId_ = docs_->itemData(i, Qt::UserRole + 1).toString();
         sourceBound_ = false;
         host_ = nullptr;
+        gestureTimer_.stop();
+        selectionTimer_.stop();
         frozen_.reset();
         selectionPopup_->hide();
         follower_->attach(nullptr);
@@ -408,26 +448,61 @@ void Sidebar::buildUi() {
     local_->setObjectName("primary");
     connect(local_, &QPushButton::clicked, this, run(&Sidebar::toggleClip));
     auto* listHeading = new QHBoxLayout;
-    auto* listTitle = new QLabel("批注列表");
-    listTitle->setObjectName("sectionTitle");
-    listHeading->addWidget(listTitle);
+    listHeading->setSpacing(3);
+    listTitle_ = groupHeading("批注列表");
+    listHeading->addWidget(listTitle_);
     listHeading->addStretch();
+    leaveTrash_ = button("返回批注", listHeading);
+    leaveTrash_->setObjectName("leaveTrash");
+    leaveTrash_->hide();
+    connect(leaveTrash_, &QPushButton::clicked, this, &Sidebar::changeTrashView);
+    searchToggle_ = button("查找", listHeading);
+    searchToggle_->setObjectName("findNote");
+    searchToggle_->setCheckable(true);
+    searchToggle_->setToolTip("查找原文、位置、转写或修订  Ctrl+F");
+    connect(searchToggle_, &QPushButton::clicked, this, &Sidebar::showSearch);
+    missingOnly_ = button("待转写", listHeading);
+    missingOnly_->setObjectName("missingOnly");
+    missingOnly_->setCheckable(true);
+    missingOnly_->setToolTip("只显示已录完且没有原稿的批注");
+    connect(missingOnly_, &QPushButton::toggled, this, &Sidebar::filterNotes);
     asrAll_ = button("全部转写", listHeading);
     asrAll_->setObjectName("transcribeAll");
     bounds->addLayout(listHeading);
+    search_ = new QLineEdit;
+    search_->setObjectName("noteSearch");
+    search_->setAccessibleName("查找批注");
+    search_->setPlaceholderText("查找原文、位置、转写或修订");
+    search_->setClearButtonEnabled(true);
+    search_->hide();
+    bounds->addWidget(search_);
+    connect(search_, &QLineEdit::textChanged, this, &Sidebar::filterNotes);
+    connect(search_, &QLineEdit::returnPressed, this, [this] { list_->setFocus(); });
     list_ = new QListWidget;
+    list_->setItemDelegate(new NoteStyle(list_));
+    list_->setMouseTracking(true);
+    list_->setUniformItemSizes(true);
+    list_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    list_->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
     list_->setAccessibleName("批注列表");
     list_->setSelectionMode(QAbstractItemView::ExtendedSelection);
     list_->setToolTip("按住 Ctrl 可逐条点选，按住 Shift 可选择连续批注");
-    list_->setMinimumHeight(45);
+    list_->setMinimumHeight(95);
     auto* emptyLayout = new QVBoxLayout(list_->viewport());
+    emptyLayout->setContentsMargins(8, 0, 8, 0);
+    emptyLayout->addStretch();
     emptyList_ = new QLabel;
     emptyList_->setObjectName("emptyList");
     emptyList_->setAlignment(Qt::AlignCenter);
     emptyList_->setWordWrap(true);
     emptyList_->setAttribute(Qt::WA_TransparentForMouseEvents);
     emptyLayout->addWidget(emptyList_);
-    bounds->addWidget(list_, 2);
+    bindEmpty_ = new QPushButton("绑定已打开的窗口…");
+    bindEmpty_->setObjectName("bindEmpty");
+    connect(bindEmpty_, &QPushButton::clicked, this, run(&Sidebar::chooseWindow));
+    emptyLayout->addWidget(bindEmpty_, 0, Qt::AlignHCenter);
+    emptyLayout->addStretch();
+    bounds->addWidget(list_, 3);
     connect(list_, &QListWidget::currentRowChanged, this, [this] {
         if (!editingView_)
             display();
@@ -436,6 +511,13 @@ void Sidebar::buildUi() {
         if (!editingView_)
             display();
     });
+    auto* content = bounds;
+    details_ = new ReviewPage;
+    details_->setMaximumHeight(244);
+    content->addWidget(details_, 4);
+    bounds = new QVBoxLayout(details_);
+    bounds->setContentsMargins(0, 0, 0, 0);
+    bounds->setSpacing(5);
     quote_ = new QLabel;
     labelText(quote_);
     quote_->setObjectName("quote");
@@ -446,7 +528,25 @@ void Sidebar::buildUi() {
     asr_ = button("转文字", actions);
     asr_->setObjectName("transcribeSelected");
     locateButton_ = button("定位原文", actions);
+    locateButton_->setObjectName("locateOriginal");
+    locateButton_->setToolTip("在原文中显示这条批注  Enter");
+    play_->setToolTip("在列表按空格回听、暂停或继续");
+    asr_->setToolTip("转写选中录音  Ctrl+T");
     bounds->addLayout(actions);
+    playback_ = new Playback;
+    bounds->addWidget(playback_);
+    playback_->onStarted = [this] {
+        details_->setMaximumHeight(290);
+        play_->setText("停止回听");
+        if (showingPlaybackStatus_)
+            status("正在回听 · 拖动进度条定位", true);
+    };
+    playback_->onFinished = [this](const QString& error) {
+        details_->setMaximumHeight(244);
+        play_->setText("回听");
+        if (showingPlaybackStatus_ || !error.isEmpty())
+            status(error.isEmpty() ? "回听结束" : error);
+    };
     connect(play_, &QPushButton::clicked, this, run(&Sidebar::play));
     connect(asr_, &QPushButton::clicked, this, [this] { guard([this] { transcribe(false); }); });
     connect(asrAll_, &QPushButton::clicked, this, [this] {
@@ -467,33 +567,57 @@ void Sidebar::buildUi() {
     area->setMinimumHeight(28);
     raw_ = new QLabel;
     labelText(raw_);
+    raw_->setAlignment(Qt::AlignTop | Qt::AlignLeft);
+    raw_->setMargin(3);
     raw_->setTextInteractionFlags(Qt::TextSelectableByMouse);
     area->setWidget(raw_);
     bounds->addWidget(area, 1);
     auto* revisionHeader = new QHBoxLayout;
     revisionHeader->addWidget(groupHeading("人工修订"));
     revisionHeader->addStretch();
-    auto* saveHint = new QLabel("自动保存到本机");
-    saveHint->setObjectName("quietLabel");
-    revisionHeader->addWidget(saveHint);
+    saveHint_ = new QLabel("自动保存到本机");
+    saveHint_->setObjectName("quietLabel");
+    revisionHeader->addWidget(saveHint_);
     bounds->addLayout(revisionHeader);
     correction_ = new QTextEdit;
     correction_->setAcceptRichText(false);
     correction_->setAccessibleName("人工修订");
-    correction_->setPlaceholderText("写下或校正这条意见…");
+    correction_->setPlaceholderText("写下修订意见，或从原稿开始…");
     correction_->setMinimumHeight(48);
     bounds->addWidget(correction_, 1);
     connect(correction_, &QTextEdit::textChanged, this, [this] {
-        if (!editingView_ && !selected_.isEmpty())
-            guard([this] { db_.correct(selected_, correction_->toPlainText()); });
+        if (editingView_ || selected_.isEmpty() || trash_)
+            return;
+        auto text = correction_->toPlainText();
+        if (text.isNull())
+            text = QStringLiteral("");
+        auto& note = notes_[selected_];
+        note.correction = text;
+        updateRow(displayedNotes_.value(selected_), note);
+        try {
+            db_.correct(selected_, text);
+            unsaved_.remove(selected_);
+        } catch (const std::exception& error) {
+            unsaved_.insert(selected_, text);
+            retryDrafts_->setToolTip(QString::fromUtf8(error.what()));
+        }
+        updateSaveState();
     });
+    bounds = content;
+    retryDrafts_ = button("重试保存", bounds);
+    retryDrafts_->setObjectName("retryDrafts");
+    retryDrafts_->hide();
+    connect(retryDrafts_, &QPushButton::clicked, this, &Sidebar::retryDrafts);
     auto* bottom = new QHBoxLayout;
     exportButton_ = button("导出报告…", bottom);
+    exportButton_->setObjectName("exportNotes");
+    exportButton_->setToolTip("导出语音、原稿和修订  Ctrl+Shift+E");
     bounds->addLayout(bottom);
     connect(exportButton_, &QPushButton::clicked, this, run(&Sidebar::exportNotes));
-    status_ = new QLabel("就绪");
+    status_ = new QLabel;
+    status_->hide();
     labelText(status_);
-    status_->setObjectName("muted");
+    status_->setObjectName("status");
     status_->setMaximumHeight(48);
     bounds->addWidget(status_);
     menu_->addAction("取消后台任务", this, [this] { cancelBackground(); });
@@ -511,7 +635,14 @@ void Sidebar::buildUi() {
         cursor.select(QTextCursor::Document);
         cursor.insertText(n->raw);
         correction_->setTextCursor(cursor);
+        correction_->setFocus();
     });
+    auto* copy = button("复制原稿", revisionHeader);
+    copy->setObjectName("copyDraft");
+    copy->setToolTip("用原始转写替换修订稿，可在修订框按 Ctrl+Z 撤销");
+    connect(copy, &QPushButton::clicked, copyTranscript_, &QAction::trigger);
+    connect(copyTranscript_, &QAction::changed, copy,
+            [copy, this] { copy->setEnabled(copyTranscript_->isEnabled()); });
     menu_->addAction("查看历次转写", this, [this] {
         if (auto n = current()) {
             auto history = db_.transcriptHistory(n->id);
@@ -540,12 +671,18 @@ void Sidebar::buildUi() {
         status(voice::revealCandidate(host_, original) ? "已显示候选位置，请核对原文"
                                                        : "候选位置已失效");
     });
-    menu_->addAction("删除这条批注", this, [this] { guard([this] { changeNote(false); }); });
-    menu_->addAction("查看／离开回收站", this, [this] {
-        trash_ = !trash_;
-        refresh();
+    auto* remove =
+        menu_->addAction("删除这条批注", this, [this] { guard([this] { changeNote(false); }); });
+    menu_->addAction("查看／离开回收站", this, &Sidebar::changeTrashView);
+    auto* restore =
+        menu_->addAction("还原这条批注", this, [this] { guard([this] { changeNote(true); }); });
+    connect(menu_, &QMenu::aboutToShow, this, [this, remove, restore] {
+        const auto n = current();
+        remove->setVisible(!trash_);
+        restore->setVisible(trash_);
+        remove->setEnabled(n && n->end >= 0 && list_->selectedItems().size() == 1);
+        restore->setEnabled(n && list_->selectedItems().size() == 1);
     });
-    menu_->addAction("还原这条批注", this, [this] { guard([this] { changeNote(true); }); });
     menu_->addSeparator();
     menu_->addAction("退出语音批注", this, &QWidget::close);
     rail_ = new QWidget;
@@ -605,8 +742,73 @@ void Sidebar::buildUi() {
         if (r == QSystemTrayIcon::Trigger)
             restoreSidebar();
     });
+    buildShortcuts();
     applyTheme();
     connect(qApp->styleHints(), &QStyleHints::colorSchemeChanged, this, [this] { applyTheme(); });
+}
+void Sidebar::buildShortcuts() {
+    auto shortcut = [](QWidget* target, QKeySequence keys, std::function<void()> run,
+                       Qt::ShortcutContext context = Qt::WindowShortcut) {
+        auto* binding = new QShortcut(keys, target, std::move(run));
+        binding->setContext(context);
+        binding->setAutoRepeat(false);
+    };
+    shortcut(this, QKeySequence::Open, [this] { guard([this] { chooseFile(); }); });
+    shortcut(this, QKeySequence::Find, [this] { showSearch(true); });
+    shortcut(this, QKeySequence("Ctrl+Shift+E"), [this] { exportButton_->click(); });
+    shortcut(this, QKeySequence("Ctrl+T"), [this] { asr_->click(); });
+    shortcut(this, QKeySequence("Ctrl+,"), [this] { guard([this] { editSettings(); }); });
+    shortcut(this, QKeySequence(Qt::Key_F2), [this] {
+        if (correction_->isEnabled())
+            correction_->setFocus();
+    });
+    shortcut(search_, QKeySequence(Qt::Key_Escape), [this] { showSearch(false); }, Qt::WidgetShortcut);
+    shortcut(
+        correction_, QKeySequence(Qt::Key_Escape), [this] { list_->setFocus(); }, Qt::WidgetShortcut);
+    shortcut(
+        list_, QKeySequence(Qt::Key_Escape),
+        [this] {
+            showSearch(false);
+            missingOnly_->setChecked(false);
+        },
+        Qt::WidgetShortcut);
+    shortcut(
+        list_, QKeySequence(Qt::Key_Space),
+        [this] {
+            if (playback_->isVisible())
+                playback_->togglePause();
+            else
+                play_->click();
+        },
+        Qt::WidgetShortcut);
+    auto openNote = [this] {
+        if (locateButton_->isEnabled())
+            locateButton_->click();
+        else
+            play_->click();
+    };
+    shortcut(list_, QKeySequence(Qt::Key_Return), openNote, Qt::WidgetShortcut);
+    shortcut(list_, QKeySequence(Qt::Key_Enter), openNote, Qt::WidgetShortcut);
+    connect(list_, &QListWidget::itemDoubleClicked, this, openNote);
+}
+void Sidebar::syncGlobalShortcut() {
+    const auto window = reinterpret_cast<HWND>(winId());
+    const auto foreground = GetAncestor(GetForegroundWindow(), GA_ROOT);
+    const bool use = !hiddenToTray_ && host_ && IsWindow(host_) &&
+                     (foreground == host_ || foreground == window) &&
+                     !(shortcutMods_ == (MOD_CONTROL | MOD_ALT) && shortcutKey_ == 'G');
+    if (use == globalShortcut_)
+        return;
+    if (use)
+        globalShortcut_ =
+            RegisterHotKey(window, globalShortcutId, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'G');
+    else {
+        UnregisterHotKey(window, globalShortcutId);
+        globalShortcut_ = false;
+    }
+    global_->setToolTip(globalShortcut_
+                            ? "开始或结束全局录音  Ctrl+Alt+G"
+                            : (use ? "Ctrl+Alt+G 已被占用，可用此按钮操作" : "开始或结束全局录音"));
 }
 void Sidebar::showHelp(const QString& topic, QWidget* owner) {
     if (!owner)
@@ -623,56 +825,76 @@ void Sidebar::showHelp(const QString& topic, QWidget* owner) {
 
 void Sidebar::applyTheme() {
     const bool dark = qApp->styleHints()->colorScheme() == Qt::ColorScheme::Dark;
-    const QString bg = dark ? "#1C222C" : "#F7F8FB", surface = dark ? "#252D39" : "#FFFFFF",
-                  line = dark ? "#3B4757" : "#D6DDE7";
-    const QString ink = dark ? "#E7EDF6" : "#1C2B40", muted = dark ? "#AAB8CB" : "#53667D",
-                  selected = dark ? "#344D73" : "#E4EDFF";
+    const QString bg = dark ? "#162128" : "#F3F6F7";
+    const QString surface = dark ? "#1E2C34" : "#FFFFFF";
+    const QString ink = dark ? "#EAF2F3" : "#172E36";
+    const QString muted = dark ? "#A5BCC3" : "#586F79";
+    const QString line = dark ? "#374C55" : "#D6E0E4";
+    const QString tint = dark ? "#25443F" : "#DCF1EA";
+    const QString accent = dark ? "#8BE3C7" : "#08695B";
     auto pal = qApp->palette();
     pal.setColor(QPalette::Window, QColor(bg));
     pal.setColor(QPalette::Base, QColor(surface));
-    pal.setColor(QPalette::Text, QColor(ink));
-    pal.setColor(QPalette::WindowText, QColor(ink));
-    pal.setColor(QPalette::ButtonText, QColor(ink));
+    for (const auto role : {QPalette::Text, QPalette::WindowText, QPalette::ButtonText})
+        pal.setColor(role, QColor(ink));
     pal.setColor(QPalette::Button, QColor(surface));
-    pal.setColor(QPalette::Highlight, QColor("#235FC9"));
+    pal.setColor(QPalette::Highlight, QColor("#157366"));
     pal.setColor(QPalette::HighlightedText, Qt::white);
+    pal.setColor(QPalette::PlaceholderText, QColor(muted));
     qApp->setPalette(pal);
-    setStyleSheet(
-        QString(
-            "QWidget{font-family:'Microsoft YaHei UI';font-size:13px;color:%1} "
-            "QLabel#sectionTitle{font-size:13px;font-weight:650;color:%1} "
-            "QPushButton#openDocument{color:%6;font-weight:600} "
-            "QLabel#quietLabel{font-size:11px;color:%2} "
-            "QPushButton[windowClose=true]{font-family:'Segoe UI';font-size:20px;font-weight:400;"
-            "border:0;background:transparent;padding:0;color:%2} "
-            "QPushButton[windowClose=true]:hover{background:#bb3643;color:white} "
-            "QLabel#heading{font-size:21px;font-weight:700} QLabel#muted{color:%2;font-size:12px} "
-            "QLabel#time{font-family:Consolas;font-size:16px;font-weight:600;color:%2} "
-            "QLabel#quote{border-left:3px solid #6290E3;padding:3px 8px;color:%2} "
-            "QPushButton,QToolButton,QComboBox{background:%3;border:1px solid "
-            "%4;border-radius:6px;padding:5px 8px} "
-            "QToolButton::menu-indicator{image:none;width:0px} "
-            "QPushButton:hover,QToolButton:hover{border-color:#7297D3} "
-            "QWidget#readingToolbar{background:%3;border:1px solid %4;} "
-            "QPushButton#compactClip{background:#245BCC;color:white;border-color:#245BCC;font-"
-            "weight:600} "
-            "QPushButton[recording=true]{background:#a93441;color:white;border-color:#a93441} "
-            "QPushButton#compactClip[recording=true]{background:#a93441;border-color:#a93441} "
-            "QPushButton#primary{color:white;background:#245BCC;border:1px solid "
-            "#245BCC;padding:7px;font-weight:600} "
-            "QPushButton#primary[recording=true]{color:white;background:#a93441;border-color:#a93441} "
-            "QPushButton#transcribeAll,QPushButton#resumeDocument{background:transparent;border:0;color:"
-            "%6;padding:2px 4px} "
-            "QPushButton#transcribeAll:disabled,QLabel#emptyList{color:%2} "
-            "QPushButton:disabled,QPushButton#primary:disabled{color:%2;background:%5;border:1px "
-            "solid %4} "
-            "QListWidget,QTextEdit,QScrollArea{background:%3;border:1px solid "
-            "%4;border-radius:6px;padding:4px} "
-            "QScrollArea#transcriptPane QLabel{background:%3} QListWidget::item{padding:5px 4px} "
-            "QScrollArea#sidebarScroll{background:transparent;border:0;padding:0} "
-            "QListWidget::item:selected{background:%5;color:%1;border-radius:4px} "
-            "QPushButton:focus,QToolButton:focus,QTextEdit:focus{border-color:#4779CB}")
-            .arg(ink, muted, surface, line, selected, dark ? "#A7C5FF" : "#2456AE"));
+    setStyleSheet(QString(R"(
+        QWidget { font-family:'Microsoft YaHei UI';font-size:13px;color:%1 }
+        QLabel#heading { font-size:18px;font-weight:700 }
+        QLabel#sectionTitle { font-weight:600 }
+        QLabel#quietLabel { color:%2;font-size:11px }
+        QLabel#muted, QLabel#status, QLabel#emptyList { color:%2;font-size:12px }
+        QLabel#time { font-family:Consolas;font-size:15px;font-weight:600;color:%6 }
+        QLabel#quote { border-left:3px solid %6;padding:2px 7px;color:%2;font-size:12px }
+        QPushButton, QToolButton, QComboBox, QLineEdit {
+            background:%3;border:1px solid %4;border-radius:7px;padding:5px 9px
+        }
+        QPushButton:hover, QToolButton:hover, QComboBox:hover { border-color:%6 }
+        QPushButton:pressed, QToolButton:pressed { background:%5 }
+        QToolButton::menu-indicator { image:none;width:0px }
+        QPushButton#openSettings,QPushButton#openGuide,QPushButton#foldToolbar,
+        QPushButton#findNote,QPushButton#missingOnly,QPushButton#leaveTrash,
+        QPushButton#copyDraft,QPushButton#transcribeAll,QPushButton#resumeDocument {
+            padding:3px 5px;color:%2;background:transparent;border:1px solid transparent;font-size:12px
+        }
+        QPushButton#copyDraft, QPushButton#transcribeAll, QPushButton#resumeDocument,
+        QPushButton#leaveTrash { color:%6;font-weight:600 }
+        QPushButton#openSettings:hover,QPushButton#openGuide:hover,QPushButton#foldToolbar:hover,
+        QPushButton#findNote:hover,QPushButton#missingOnly:hover,QPushButton#leaveTrash:hover,
+        QPushButton#copyDraft:hover,QPushButton#transcribeAll:hover,QPushButton#resumeDocument:hover,
+        QPushButton#findNote:checked,QPushButton#missingOnly:checked { background:%5;color:%6 }
+        QPushButton[windowClose=true] {font:20px 'Segoe UI';border:0;background:transparent;padding:0;color:%2}
+        QPushButton[windowClose=true]:hover { background:#B33442;color:white }
+        QWidget#readingToolbar { background:%3;border:1px solid %4 }
+        QPushButton#openDocument, QPushButton#primary, QPushButton#compactClip {
+            background:#126C5F;border-color:#126C5F;color:#FFFFFF;font-weight:600
+        }
+        QPushButton#openDocument:hover, QPushButton#primary:hover, QPushButton#compactClip:hover {
+            background:#095548
+        }
+        QPushButton#exportNotes { background:%5;border-color:%5;color:%6;font-weight:600;padding:7px }
+        QPushButton#exportNotes:hover { border-color:%6 }
+        QPushButton#retryDrafts { color:#B2353B;background:%3;border:1px solid #B2353B }
+        QPushButton#bindEmpty { color:%6;border-color:%4 }
+        QPushButton[recording=true], QPushButton#primary[recording=true], QPushButton#compactClip[recording=true] {
+            background:#B23443;color:white;border-color:#B23443
+        }
+        QPushButton:disabled, QPushButton#primary:disabled, QPushButton#compactClip:disabled,
+        QPushButton#exportNotes:disabled { color:%2;background:%7;border:1px solid %4 }
+        QPushButton#transcribeAll:disabled,QPushButton#copyDraft:disabled { color:%2;font-weight:400 }
+        QListWidget,QTextEdit,QScrollArea { background:%3;border:1px solid %4;border-radius:8px;padding:4px }
+        QScrollArea#transcriptPane QLabel { background:%3 }
+        QScrollArea#sidebarScroll { background:transparent;border:0;padding:0 }
+        QPushButton:focus,QToolButton:focus,QLineEdit:focus,QTextEdit:focus,QListWidget:focus { border-color:%6 }
+        QSlider#playbackProgress::groove:horizontal { height:4px;background:%4;border-radius:2px }
+        QSlider#playbackProgress::sub-page:horizontal { background:%6;border-radius:2px }
+        QSlider#playbackProgress::handle:horizontal { background:%6;width:12px;margin:-4px 0;border-radius:6px }
+    )")
+                      .arg(ink, muted, surface, line, tint, accent, bg));
 }
 void Sidebar::chooseFile() {
     auto file = QFileDialog::getOpenFileName(
@@ -861,6 +1083,7 @@ void Sidebar::bind(HWND w) {
     ++selectionGeneration_;
     frozen_.reset();
     host_ = w;
+    syncGlobalShortcut();
     follower_->attach(w);
     syncHighlights();
     if (!hiddenToTray_)
@@ -868,6 +1091,7 @@ void Sidebar::bind(HWND w) {
     updateControls();
 }
 void Sidebar::foreground(HWND w) {
+    syncGlobalShortcut();
     if (!w)
         return;
     if (!opening_.isEmpty() && sumatra_ && sumatra_->isSource(opening_) && sumatra_->owns(w)) {
@@ -954,6 +1178,7 @@ void Sidebar::foreground(HWND w) {
 void Sidebar::closeSource() {
     ++selectionGeneration_;
     host_ = nullptr;
+    syncGlobalShortcut();
     sourceBound_ = false;
     frozen_.reset();
     selectionPopup_->hide();
@@ -1185,13 +1410,14 @@ void Sidebar::requestSelection(bool forClip) {
     });
 }
 void Sidebar::updateControls() {
+    syncGlobalShortcut();
     bool running = !recording_.isEmpty();
     global_->setText(checkingGlobal_ ? "正在读取文档…"
                                      : (full_.isEmpty() ? "开始全局录音" : "结束全局录音"));
     global_->setEnabled(!checkingGlobal_ && (stoppedClip_.isEmpty() || !full_.isEmpty()) &&
                         (!full_.isEmpty() || (host_ && (sourceBound_ || document_.isEmpty()))));
     local_->setText(!stoppedClip_.isEmpty()
-                        ? "正在定位已保存的录音…"
+                        ? "已存 · 定位中"
                         : (pendingClip_ || !clip_.isEmpty() ? "结束这条批注" : "开始选区批注"));
     local_->setEnabled(stoppedClip_.isEmpty() && ((host_ && (sourceBound_ || document_.isEmpty())) ||
                                                   pendingClip_ || !clip_.isEmpty()));
@@ -1299,8 +1525,130 @@ void Sidebar::loadDocumentGroups() {
     if (selected >= 0)
         docs_->setCurrentIndex(selected);
 }
+void Sidebar::updateSaveState() {
+    retryDrafts_->setVisible(!unsaved_.isEmpty());
+    if (!unsaved_.isEmpty())
+        retryDrafts_->setText(QString("%1 条修订未写入磁盘 · 重试保存").arg(unsaved_.size()));
+    if (unsaved_.contains(selected_))
+        saveHint_->setText("尚未保存");
+    else
+        saveHint_->setText(notes_.value(selected_).correction.isNull() ? "输入即保存" : "已保存到本机");
+}
+bool Sidebar::retryDrafts() {
+    for (auto it = unsaved_.begin(); it != unsaved_.end();) {
+        try {
+            db_.correct(it.key(), it.value());
+            it = unsaved_.erase(it);
+        } catch (const std::exception& error) {
+            retryDrafts_->setToolTip(QString::fromUtf8(error.what()));
+            ++it;
+        }
+    }
+    updateSaveState();
+    return unsaved_.isEmpty();
+}
+void Sidebar::updateRow(QListWidgetItem* item, const Note& note) {
+    const bool global = note.kind == "full";
+    const bool playable = note.end > note.start;
+    QString text = global ? QStringLiteral("全局录音") : note.quote.left(120).simplified();
+    if (text.isEmpty())
+        text = note.location;
+    QString detail = global ? QStringLiteral("整场审阅") : note.location;
+    if (playable) {
+        const auto length = note.end - note.start;
+        detail += "  ·  " + (length < 16000 ? QStringLiteral("不足 1 秒") : ts(length));
+    }
+    if (note.interrupted && playable)
+        detail += "  ·  中断恢复";
+    if (!global && note.token.isEmpty() && !note.host.isEmpty() && sourceBound_)
+        detail += "  ·  待绑定高亮";
+    QString state;
+    if (note.interrupted && note.end == note.start)
+        state = "仅文字";
+    else if (note.end < 0)
+        state = "录音中";
+    else if (!note.correction.isEmpty())
+        state = "已修订";
+    else if (!note.raw.isNull())
+        state = "已转写";
+    else
+        state = "待转写";
+    const QString at = ts(note.start);
+    item->setText(at + "   " + text + "  " + detail + " · " + state);
+    item->setData(NoteStyle::Time, at);
+    item->setData(NoteStyle::Title, text);
+    item->setData(NoteStyle::Detail, detail);
+    item->setData(NoteStyle::State, state);
+    item->setData(readyToTranscribe, playable);
+    item->setData(hasTranscript, !note.raw.isNull());
+    item->setToolTip(Qt::convertFromPlainText(detail + "\n" + (global ? text : note.quote.left(500))));
+}
+void Sidebar::changeTrashView() {
+    trash_ = !trash_;
+    refresh();
+}
+void Sidebar::showSearch(bool show) {
+    searchToggle_->setChecked(show);
+    search_->setVisible(show);
+    if (show) {
+        search_->setFocus();
+        search_->selectAll();
+    } else {
+        search_->clear();
+        list_->setFocus();
+    }
+}
+void Sidebar::filterNotes() {
+    const auto query = search_->text().trimmed();
+    const bool pending = missingOnly_->isChecked();
+    list_->setProperty("filtered", pending || !query.isEmpty());
+    const QSignalBlocker block(list_);
+    const auto previous = list_->selectedItems();
+    auto* keep = list_->currentItem();
+    visibleCount_ = 0;
+    QListWidgetItem* first = nullptr;
+    for (int i = 0; i < list_->count(); ++i) {
+        auto* item = list_->item(i);
+        const auto note = notes_.constFind(item->data(Qt::UserRole).toString());
+        const bool matches = matchesFilter(*note, *item, query, pending);
+        if (matches) {
+            ++visibleCount_;
+            if (!first)
+                first = item;
+        }
+        item->setHidden(!matches);
+    }
+    // The view may move selection while hiding its current row. Preserve only explicit matches.
+    list_->clearSelection();
+    for (auto* item : previous)
+        if (!item->isHidden())
+            item->setSelected(true);
+    if (!keep || !keep->isSelected())
+        keep = list_->selectedItems().value(0, first);
+    list_->setCurrentItem(keep, QItemSelectionModel::NoUpdate);
+    if (keep) {
+        keep->setSelected(true);
+        list_->scrollToItem(keep);
+    }
+    if (!editingView_)
+        display();
+}
 void Sidebar::refresh(const QString& prefer) {
     editingView_ = true;
+    if (listIdentity_ != documentId_ || listDocument_ != document_ || listTrash_ != trash_ ||
+        (!prefer.isEmpty() && !recording_.isEmpty())) {
+        listIdentity_ = documentId_;
+        listDocument_ = document_;
+        listTrash_ = trash_;
+        const QSignalBlocker searchBlock(search_), pendingBlock(missingOnly_);
+        search_->clear();
+        search_->hide();
+        searchToggle_->setChecked(false);
+        missingOnly_->setChecked(false);
+    }
+    asrAll_->setVisible(!trash_ || batch_.has_value());
+    missingOnly_->setVisible(!trash_);
+    leaveTrash_->setVisible(trash_);
     auto old = prefer.isEmpty() ? selected_ : prefer;
     QSet<QString> selection;
     if (prefer.isEmpty())
@@ -1313,23 +1661,17 @@ void Sidebar::refresh(const QString& prefer) {
     } else
         docs_->setCurrentIndex(-1);
     displayedNotes_.clear();
+    notes_.clear();
     list_->clear();
     int row = -1;
-    for (const auto& n : db_.groupItems(document_, documentId_, trash_)) {
-        auto title = n.kind == "full" ? QString("全局录音") : n.location + "  " + n.quote.left(28);
-        if (sourceBound_ && !trash_ && n.kind == "clip" && n.token.isEmpty() &&
-            (n.host == "Microsoft Word" || n.host == "Microsoft Excel" ||
-             n.host == "Microsoft PowerPoint" || n.host == "VS Code"))
-            title += " · 待绑定高亮";
-        if (n.interrupted)
-            title += " · 已中断";
-        if (!n.raw.isNull())
-            title += " · 已转写";
-        auto* item = new QListWidgetItem(ts(n.start) + "   " + title, list_);
+    for (auto n : db_.groupItems(document_, documentId_, trash_)) {
+        if (unsaved_.contains(n.id))
+            n.correction = unsaved_.value(n.id);
+        auto* item = new QListWidgetItem(list_);
+        notes_.insert(n.id, n);
         displayedNotes_.insert(n.id, item);
         item->setData(Qt::UserRole, n.id);
-        item->setData(readyToTranscribe, n.end > n.start);
-        item->setData(hasTranscript, !n.raw.isNull());
+        updateRow(item, n);
         if (selection.contains(n.id))
             item->setSelected(true);
         if (n.id == old)
@@ -1342,6 +1684,7 @@ void Sidebar::refresh(const QString& prefer) {
                              QItemSelectionModel::NoUpdate);
     else
         list_->setCurrentRow(row >= 0 ? row : list_->count() - 1);
+    filterNotes();
     editingView_ = false;
     display();
     updateControls();
@@ -1349,47 +1692,69 @@ void Sidebar::refresh(const QString& prefer) {
 }
 std::optional<Note> Sidebar::current() const {
     auto* item = list_->currentItem();
-    if (!item || !item->isSelected())
+    if (!item || !item->isSelected() || item->isHidden())
         item = list_->selectedItems().value(0);
-    if (!item)
+    if (!item || item->isHidden())
         return {};
-    auto selected = item->data(Qt::UserRole).toString();
-    for (const auto& n : db_.groupItems(document_, documentId_, trash_))
-        if (n.id == selected)
-            return n;
-    return {};
+    const auto it = notes_.constFind(item->data(Qt::UserRole).toString());
+    return it == notes_.cend() ? std::optional<Note>{} : *it;
 }
 void Sidebar::display() {
     bool before = editingView_;
     editingView_ = true;
     auto n = current();
     const auto id = n ? n->id : QString();
-    if (selected_ != id && (preparingPlayback_ || playbackEnd_.isActive())) {
+    const auto chosen = list_->selectedItems().size();
+    listTitle_->setText(chosen > 1 ? QString("已选 %1 条").arg(chosen)
+                                   : QString("批注列表  %1").arg(visibleCount_));
+    quote_->setVisible(n && (n->kind == "clip" || n->interrupted));
+    quote_->setToolTip(n ? Qt::convertFromPlainText(n->quote.left(800)) : QString());
+    if (selected_ != id && playback_->active()) {
         stopPlayback();
         if (showingPlaybackStatus_)
             status("回听已停止");
     }
-    quote_->setText(n ? (n->kind == "full" ? "全局审阅" : n->quote.left(250)) : QString());
+    if (selected_ != id && correction_->hasFocus())
+        list_->setFocus();
+    QString quote;
+    if (n) {
+        if (n->interrupted && n->start == n->end)
+            quote = "音频不可用 · 原文和文字仍可导出";
+        else if (n->kind == "clip")
+            quote = n->quote.isEmpty() ? n->location : n->quote.left(250).simplified();
+        else
+            quote = "已保留中断前的录音";
+    }
+    quote_->setText(quote);
     raw_->setText(n && !n->raw.isNull() ? (n->raw.isEmpty() ? QString("未识别到语音") : n->raw)
                                         : "尚未转写");
     const auto revision = n ? n->correction : QString();
-    if (selected_ != id || correction_->toPlainText() != revision)
+    if (selected_ != id || correction_->toPlainText() != revision) {
         correction_->setPlainText(revision);
+    }
+    saveHint_->setVisible(n && !trash_);
     selected_ = id;
+    updateSaveState();
     correction_->setEnabled(n.has_value() && !trash_);
     copyTranscript_->setEnabled(n && !n->raw.isEmpty() && !trash_);
     locateButton_->setEnabled(n && n->kind == "clip");
     exportButton_->setEnabled(
-        !working_ && !trash_ &&
-        std::any_of(displayedNotes_.cbegin(), displayedNotes_.cend(),
-                    [](auto* item) { return item->data(readyToTranscribe).toBool(); }));
-    emptyList_->setVisible(list_->count() == 0);
-    if (!list_->count())
-        emptyList_->setText(trash_ ? "回收站里还没有批注"
-                            : document_.isEmpty() ? "打开一份文件，选中原文后即可录下第一条批注"
+        !working_ && !trash_ && std::any_of(notes_.cbegin(), notes_.cend(), [this](const Note& note) {
+            return !displayedNotes_.value(note.id)->isHidden() &&
+                   (note.end > note.start || (note.interrupted && note.end == note.start));
+        }));
+    emptyList_->setVisible(visibleCount_ == 0);
+    bindEmpty_->setVisible(document_.isEmpty() && !host_ && !trash_);
+    searchToggle_->setEnabled(list_->count() > 0 || !search_->text().isEmpty());
+    missingOnly_->setEnabled(list_->count() > 0 || missingOnly_->isChecked());
+    details_->setVisible(visibleCount_ > 0);
+    exportButton_->setVisible(list_->count() > 0 && !trash_);
+    if (!visibleCount_)
+        emptyList_->setText(list_->count() ? "没有匹配的批注，按 Esc 清除筛选"
+                            : trash_       ? "回收站里还没有批注"
+                            : document_.isEmpty() ? "打开文件，选中一句话\n点「开始选区批注」录下意见"
                                                   : "这份文档还没有批注");
     play_->setEnabled(n && n->end > n->start);
-    play_->setText(preparingPlayback_ ? "取消回听" : (playbackEnd_.isActive() ? "停止回听" : "回听"));
     updateTranscriptionButtons();
     editingView_ = before;
 }
@@ -1541,6 +1906,7 @@ void Sidebar::beginClipAudio() {
         start_ = recorder_.position();
 }
 void Sidebar::startInput(const QString& id) {
+    stopPlayback();
     auto dir = db_.audioDir(id).toStdWString();
     if (settings_.value("audioMode", "compatible") == "wasapi")
         recorder_.start(dir);
@@ -1701,16 +2067,12 @@ void Sidebar::tick() {
     compactTime_->setText(time_->text());
 }
 void Sidebar::stopPlayback() {
-    if (preparingPlayback_)
-        playbackCancel_.request_stop();
-    if (playbackEnd_.isActive()) {
-        playbackEnd_.stop();
-        PlaySoundW(nullptr, nullptr, 0);
-        play_->setText("回听");
-    }
+    details_->setMaximumHeight(244);
+    playback_->stop();
+    play_->setText("回听");
 }
 void Sidebar::play() {
-    if (preparingPlayback_ || playbackEnd_.isActive()) {
+    if (playback_->active()) {
         stopPlayback();
         status("回听已停止");
         return;
@@ -1718,52 +2080,9 @@ void Sidebar::play() {
     auto n = current();
     if (!n || n->end <= n->start)
         return;
-    QDir().mkpath(db_.root() + "/tmp");
-    auto file = db_.root() + "/tmp/playback.wav";
-    PlaySoundW(nullptr, nullptr, 0);
-    preparingPlayback_ = true;
-    playbackCancel_ = std::stop_source{};
+    playback_->start(db_.audioDir(n->recording), n->start, n->end);
     play_->setText("取消回听");
     status("正在准备回听…", true);
-    QPointer<Sidebar> view(this);
-    auto directory = db_.audioDir(n->recording);
-    QThreadPool::globalInstance()->start(
-        [view, file, directory, note = *n, cancel = playbackCancel_.get_token()] {
-            QString error;
-            try {
-                voice::renderWave(directory.toStdWString(), note.start, note.end, file.toStdWString(),
-                                  cancel);
-            } catch (const std::exception& ex) {
-                error = QString::fromUtf8(ex.what());
-            }
-            QMetaObject::invokeMethod(
-                qApp,
-                [view, file, note, error, cancel] {
-                    if (!view)
-                        return;
-                    view->preparingPlayback_ = false;
-                    view->play_->setText("回听");
-                    if (view->closeAfterPlayback_) {
-                        view->closeAfterPlayback_ = false;
-                        view->close();
-                        return;
-                    }
-                    if (view->selected_ != note.id || cancel.stop_requested())
-                        return;
-                    if (!error.isEmpty()) {
-                        view->status(error);
-                        return;
-                    }
-                    if (PlaySoundW(file.toStdWString().c_str(), nullptr,
-                                   SND_FILENAME | SND_ASYNC | SND_NODEFAULT)) {
-                        view->playbackEnd_.start(int((note.end - note.start + 15) / 16));
-                        view->play_->setText("停止回听");
-                        view->status("正在回听 " + ts(note.end - note.start), true);
-                    } else
-                        view->status("播放设备不可用");
-                },
-                Qt::QueuedConnection);
-        });
 }
 void Sidebar::changeNote(bool restore) {
     auto n = current();
@@ -1869,6 +2188,10 @@ QString Sidebar::registerShortcut(unsigned mods, unsigned key) {
     if (shortcutRegistered_ && mods == shortcutMods_ && key == shortcutKey_)
         return {};
     const auto window = reinterpret_cast<HWND>(winId());
+    if (globalShortcut_ && mods == (MOD_CONTROL | MOD_ALT) && key == 'G') {
+        UnregisterHotKey(window, globalShortcutId);
+        globalShortcut_ = false;
+    }
     const int nextId = shortcutId_ == 1 ? 2 : 1;
     if (!RegisterHotKey(window, nextId, mods | MOD_NOREPEAT, key))
         return "这个快捷键已被占用，请换一个组合";
@@ -1878,6 +2201,7 @@ QString Sidebar::registerShortcut(unsigned mods, unsigned key) {
     shortcutId_ = nextId;
     shortcutMods_ = mods;
     shortcutKey_ = key;
+    syncGlobalShortcut();
     return {};
 }
 
@@ -1926,9 +2250,10 @@ void Sidebar::setup(const QString& action, const QString& model) {
 }
 
 void Sidebar::updateTranscriptionButtons() {
+    asrAll_->setVisible(!trash_ || batch_.has_value());
     int chosen = 0;
     for (auto* item : list_->selectedItems())
-        chosen += item->data(readyToTranscribe).toBool();
+        chosen += !item->isHidden() && item->data(readyToTranscribe).toBool();
     asr_->setText(chosen > 1 ? QString("转文字 (%1)").arg(chosen) : QString("转文字"));
     asr_->setEnabled(!working_ && !trash_ && chosen > 0);
     if (batch_) {
@@ -1938,17 +2263,21 @@ void Sidebar::updateTranscriptionButtons() {
         asrAll_->setEnabled(!batch_->cancelled);
         asrAll_->setToolTip(QString("取消《%1》的转写，已完成的原稿会保留。").arg(batch_->documentName));
     } else {
-        asrAll_->setText("全部转写");
+        const bool filtered = list_->property("filtered").toBool();
+        asrAll_->setText(filtered ? "转写匹配项" : "全部转写");
         asrAll_->setToolTip(
             "使用默认引擎转写本文档所有已结束的录音。更多 → 全文档转写选项可筛选无原稿的批注。");
         asrAll_->setEnabled(
             !working_ && !trash_ &&
-            std::any_of(displayedNotes_.cbegin(), displayedNotes_.cend(),
-                        [](auto* item) { return item->data(readyToTranscribe).toBool(); }));
+            std::any_of(displayedNotes_.cbegin(), displayedNotes_.cend(), [](auto* item) {
+                return !item->isHidden() && item->data(readyToTranscribe).toBool();
+            }));
+        if (filtered)
+            asrAll_->setToolTip("只转写当前筛选结果中已结束的录音");
     }
 }
 void Sidebar::cancelBackground() {
-    if (preparingPlayback_) {
+    if (playback_->preparing()) {
         stopPlayback();
         status("回听已取消");
     }
@@ -1967,7 +2296,8 @@ void Sidebar::transcribe(bool wholeDocument, bool chooseOptions) {
     QStringList ids, missing;
     for (int row = 0; row < list_->count(); ++row) {
         auto* item = list_->item(row);
-        if ((wholeDocument || item->isSelected()) && item->data(readyToTranscribe).toBool()) {
+        if ((chooseOptions || !item->isHidden()) && (wholeDocument || item->isSelected()) &&
+            item->data(readyToTranscribe).toBool()) {
             const auto id = item->data(Qt::UserRole).toString();
             ids << id;
             if (!item->data(hasTranscript).toBool())
@@ -2044,38 +2374,38 @@ void Sidebar::nextTranscription() {
                        .arg(batch.documentName)
                        .arg(batch.started)
                        .arg(batch.notes.size()));
-            jobs_.transcribe(*note, batch.provider, batch.model,
-                             [this, id, title](bool ok, const QString& result) {
-                                 auto& batch = *batch_;
-                                 try {
-                                     if (ok) {
-                                         if (db_.addTranscript(id, result, batch.provider)) {
-                                             ++batch.saved;
-                                             if (auto* item = displayedNotes_.value(id);
-                                                 item && !item->data(hasTranscript).toBool()) {
-                                                 item->setData(hasTranscript, true);
-                                                 item->setText(item->text() + " · 已转写");
-                                             }
-                                             if (id == selected_)
-                                                 display();
-                                         } else {
-                                             ++batch.skipped;
-                                         }
-                                         if (batch.provider == "deepseek") {
-                                             QDir dir(db_.root() + "/jobs");
-                                             const auto name = id + "-deepseek.json";
-                                             for (const auto& file :
-                                                  dir.entryList({name, name + ".part-*"}, QDir::Files))
-                                                 dir.remove(file);
-                                         }
-                                     } else if (!batch.cancelled) {
-                                         batch.failures << title + "：" + result;
-                                     }
-                                 } catch (const std::exception& ex) {
-                                     batch.failures << title + "：" + QString::fromUtf8(ex.what());
-                                 }
-                                 nextTranscription();
-                             });
+            jobs_.transcribe(
+                *note, batch.provider, batch.model, [this, id, title](bool ok, const QString& result) {
+                    auto& batch = *batch_;
+                    try {
+                        if (ok) {
+                            if (db_.addTranscript(id, result, batch.provider)) {
+                                ++batch.saved;
+                                if (auto* item = displayedNotes_.value(id)) {
+                                    auto& note = notes_[id];
+                                    note.raw = result.isNull() ? QStringLiteral("") : result;
+                                    updateRow(item, note);
+                                }
+                                if (id == selected_)
+                                    display();
+                            } else {
+                                ++batch.skipped;
+                            }
+                            if (batch.provider == "deepseek") {
+                                QDir dir(db_.root() + "/jobs");
+                                const auto name = id + "-deepseek.json";
+                                for (const auto& file :
+                                     dir.entryList({name, name + ".part-*"}, QDir::Files))
+                                    dir.remove(file);
+                            }
+                        } else if (!batch.cancelled) {
+                            batch.failures << title + "：" + result;
+                        }
+                    } catch (const std::exception& ex) {
+                        batch.failures << title + "：" + QString::fromUtf8(ex.what());
+                    }
+                    nextTranscription();
+                });
             return;
         } catch (const std::exception& ex) {
             batch.failures
@@ -2093,62 +2423,72 @@ void Sidebar::nextTranscription() {
     const auto details = batch.failures.join('\n');
     batch_.reset();
     working_ = false;
-    display();
+    if (focusWidget() == correction_ && list_->property("filtered").toBool()) {
+        // A completed transcript can remove the very row whose revision is being typed.
+        // Retire the filter instead of redirecting the next keystroke to the next note.
+        const auto note = notes_.constFind(selected_);
+        const auto term = search_->text().trimmed();
+        const auto* item = displayedNotes_.value(selected_);
+        if (note != notes_.cend() && item && !matchesFilter(*note, *item, term, missingOnly_->isChecked())) {
+            const QSignalBlocker searchBlock(search_), pendingBlock(missingOnly_);
+            search_->clear();
+            missingOnly_->setChecked(false);
+            summary += " · 已清除筛选，继续编辑当前条目";
+        }
+    }
+    filterNotes();
     status(summary);
     if (!details.isEmpty())
         status_->setToolTip(details);
 }
 void Sidebar::exportNotes() {
-    if (document_.isEmpty() || working_)
+    if (document_.isEmpty() || working_ || trash_)
         return;
+    if (!unsaved_.isEmpty() && !retryDrafts()) {
+        status("请先保存修订，再导出报告");
+        return;
+    }
+    QSet<QString> selected;
+    std::optional<QSet<QString>> visible;
+    if (list_->property("filtered").toBool())
+        visible.emplace();
+    for (int row = 0; row < list_->count(); ++row) {
+        const auto* item = list_->item(row);
+        if (item->isHidden())
+            continue;
+        const auto id = item->data(Qt::UserRole).toString();
+        if (visible)
+            visible->insert(id);
+        if (item->isSelected())
+            selected.insert(id);
+    }
     QList<Note> notes;
     for (const auto& n : db_.groupItems(document_, documentId_))
-        if (n.end > n.start)
+        if (n.end > n.start || (n.interrupted && n.end == n.start))
             notes << n;
     if (notes.isEmpty()) {
         status("请先完成一条录音");
         return;
     }
-    bool ok = false;
-    QStringList scopes = {"本文档全部批注", "当前选中的批注"};
-    auto scope = QInputDialog::getItem(this, "导出范围", "包含哪些录音", scopes, 0, false, &ok);
-    if (!ok)
+    ExportDialog dialog(notes, selected, visible, settings_.value("exportFolder").toString(), this);
+    if (dialog.exec() != QDialog::Accepted)
         return;
-    if (scope == scopes.back()) {
-        auto n = current();
-        if (!n || n->end <= n->start)
-            return;
-        notes = {*n};
-    }
-    QStringList formats = {"Markdown 和 Word", "Markdown", "Word"};
-    auto format = QInputDialog::getItem(this, "导出格式", "报告格式", formats, 0, false, &ok);
-    if (!ok)
-        return;
-    bool clipFiles = true;
-    if (scope == scopes.front() &&
-        std::any_of(notes.begin(), notes.end(), [](const Note& n) { return n.kind == "full"; }) &&
-        notes.size() > 1)
-        clipFiles =
-            QMessageBox::question(this, "音频附件", "除整场录音外，也为每条批注生成独立的声音文件？") ==
-            QMessageBox::Yes;
-    auto parent = QFileDialog::getExistingDirectory(this, "选择报告存放位置");
-    if (parent.isEmpty())
-        return;
-    auto dest = QDir(parent).filePath("语音批注-" +
-                                      QDateTime::currentDateTime().toString("yyyyMMdd-HHmmss-zzz"));
+    const auto folder = dialog.directory();
+    const auto dest = QDir(folder).filePath(
+        "语音批注-" + QDateTime::currentDateTime().toString("yyyyMMdd-HHmmss-zzz"));
     working_ = true;
     display();
-    status("正在导出报告与原声…");
-    jobs_.exportNotes(notes, dest,
-                      format == formats[0]   ? "both"
-                      : format == formats[1] ? "md"
-                                             : "docx",
-                      clipFiles, [this, dest](bool ok, auto msg) {
+    status(QString("正在导出 %1 条批注…").arg(dialog.notes().size()));
+    jobs_.exportNotes(dialog.notes(), dest, dialog.format(), dialog.separateClips(),
+                      [this, dest, folder, open = dialog.openFolder()](bool ok, const QString& msg) {
                           working_ = false;
                           display();
-                          status(ok ? "已导出到 " + dest : msg);
-                          if (ok)
-                              QDesktopServices::openUrl(QUrl::fromLocalFile(dest));
+                          status(ok ? "已导出到 " + QDir::toNativeSeparators(dest) : msg);
+                          if (ok) {
+                              settings_.setValue("exportFolder", folder);
+                              if (open && !hiddenToTray_)
+                                  QDesktopServices::openUrl(QUrl::fromLocalFile(dest));
+                          }
                       });
 }
 bool Sidebar::nativeEvent(const QByteArray& type, void* ptr, qintptr* result) {
@@ -2175,6 +2515,14 @@ bool Sidebar::nativeEvent(const QByteArray& type, void* ptr, qintptr* result) {
         *result = 0;
         return true;
     }
+    if (m->message == WM_HOTKEY && int(m->wParam) == globalShortcutId) {
+        const auto foreground = GetAncestor(GetForegroundWindow(), GA_ROOT);
+        if (globalShortcut_ && !hiddenToTray_ && !QApplication::activeModalWidget() &&
+            (foreground == host_ || foreground == reinterpret_cast<HWND>(winId())))
+            global_->click();
+        *result = 0;
+        return true;
+    }
     if (m->message == WM_HOTKEY && int(m->wParam) == shortcutId_) {
         const bool editingShortcut =
             settingsPanel_ && settingsPanel_->captureRegisteredShortcut(shortcutMods_, shortcutKey_);
@@ -2195,6 +2543,12 @@ void Sidebar::closeEvent(QCloseEvent* e) {
         e->ignore();
         return;
     }
+    if (!unsaved_.isEmpty() && !retryDrafts()) {
+        e->ignore();
+        restoreSidebar();
+        status("还有修订尚未写入磁盘，请重试保存或复制文字后再退出");
+        return;
+    }
     if (working_ || pendingClip_) {
         if (!exitingAfterJob_) {
             exitingAfterJob_ = true;
@@ -2213,12 +2567,7 @@ void Sidebar::closeEvent(QCloseEvent* e) {
         e->ignore();
         return;
     }
-    if (preparingPlayback_) {
-        closeAfterPlayback_ = true;
-        stopPlayback();
-        e->ignore();
-        return;
-    }
+    stopPlayback();
     e->accept();
     qApp->quit();
 }

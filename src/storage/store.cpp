@@ -8,6 +8,9 @@
 #include <windows.h>
 #include <stdexcept>
 namespace {
+const auto noUserWork = QStringLiteral(
+    " AND correction IS NULL AND NOT EXISTS(SELECT 1 FROM transcript t WHERE t.note=note.id)"
+    " AND NOT EXISTS(SELECT 1 FROM binding_history b WHERE b.note=note.id)");
 QString id() {
     return QUuid::createUuid().toString(QUuid::WithoutBraces);
 }
@@ -21,7 +24,8 @@ Store::Store(const QString& dir)
       db_(QSqlDatabase::addDatabase("QSQLITE", connection_)) {
     require(QDir().mkpath(directory_ + "/audio"), "无法创建批注项目目录");
     db_.setDatabaseName(directory_ + "/review.sqlite3");
-    require(db_.open(), db_.lastError().text());
+    if (!db_.open())
+        throw std::runtime_error(("无法打开批注库：" + db_.lastError().text()).toStdString());
     sql("PRAGMA foreign_keys=ON");
     sql("PRAGMA journal_mode=WAL");
     sql("CREATE TABLE IF NOT EXISTS recording(id TEXT PRIMARY KEY, document TEXT NOT NULL, global_mode "
@@ -64,10 +68,12 @@ Store::~Store() {
 }
 QSqlQuery Store::sql(const QString& statement, const QVariantList& params) const {
     QSqlQuery q(db_);
-    require(q.prepare(statement), q.lastError().text());
+    if (!q.prepare(statement))
+        throw std::runtime_error(("批注库查询失败：" + q.lastError().text()).toStdString());
     for (const auto& p : params)
         q.addBindValue(p);
-    require(q.exec(), q.lastError().text());
+    if (!q.exec())
+        throw std::runtime_error(("批注库操作失败：" + q.lastError().text()).toStdString());
     return q;
 }
 QString Store::fileIdentity(const QString& path) {
@@ -145,8 +151,13 @@ QString Store::saveUnlocatedClip(const QString& recording, qint64 start, qint64 
     return n;
 }
 void Store::finish(const QString& n, qint64 e) {
-    sql("UPDATE note SET last=MIN(COALESCE(requested_end,?),?) WHERE id=? AND last IS NULL", {e, e, n});
-    sql("DELETE FROM note WHERE id=? AND last<=first", {n});
+    sql("DELETE FROM note WHERE id=? AND last IS NULL AND (first>=? OR requested_end<=first)" +
+            noUserWork,
+        {n, e});
+    sql("UPDATE note SET last=MAX(first,MIN(COALESCE(requested_end,?),?)),"
+        "interrupted=CASE WHEN first>=? OR requested_end<=first THEN 1 ELSE interrupted END "
+        "WHERE id=? AND last IS NULL",
+        {e, e, e, n});
 }
 void Store::closeRecording(const QString& r, qint64 e) {
     sql("BEGIN IMMEDIATE");
@@ -162,11 +173,25 @@ void Store::closeRecording(const QString& r, qint64 e) {
 void Store::recover(const QString& r, qint64 e) {
     sql("BEGIN IMMEDIATE");
     try {
-        sql("UPDATE note SET interrupted=1,last=MIN(COALESCE(requested_end,last,?),?) WHERE recording=? "
-            "AND (last IS NULL OR last>?)",
-            {e, e, r, e});
-        sql("DELETE FROM note WHERE recording=? AND last<=first", {r});
-        sql("UPDATE recording SET closed=1,samples=? WHERE id=?", {e, r});
+        const auto closed =
+            sql("UPDATE recording SET closed=1,samples=? WHERE id=? AND closed=0", {e, r});
+        if (closed.numRowsAffected() == 1) {
+            // Capture may publish sound before the host finishes reading the selection.
+            if (e > 0)
+                sql("INSERT INTO note(id,recording,kind,location,first,last,interrupted) "
+                    "SELECT ?,id,'clip',?,0,?,1 FROM recording WHERE id=? AND global_mode=0 AND "
+                    "file_id<>'' AND NOT EXISTS(SELECT 1 FROM note WHERE recording=?)",
+                    {id(), QStringLiteral("未取得原文位置"), e, r, r});
+            // A missing tail can remove all audio of a completed note. Preserve its identity,
+            // history and text, with an empty half-open range that cannot be played or transcribed.
+            sql("DELETE FROM note WHERE recording=? AND last IS NULL AND "
+                "(first>=? OR requested_end<=first)" +
+                    noUserWork,
+                {r, e});
+            sql("UPDATE note SET interrupted=1,last=MAX(first,MIN(COALESCE(last,requested_end,?),?)) "
+                "WHERE recording=? AND (last IS NULL OR last>?)",
+                {e, e, r, e});
+        }
         sql("COMMIT");
     } catch (...) {
         sql("ROLLBACK");
@@ -182,8 +207,8 @@ QStringList Store::interruptedRecordings() const {
 }
 QStringList Store::emptyRecordings() const {
     QStringList out;
-    auto q = sql(
-        "SELECT id FROM recording WHERE NOT EXISTS(SELECT 1 FROM note WHERE recording=recording.id)");
+    auto q = sql("SELECT id FROM recording WHERE closed=1 AND NOT EXISTS(SELECT 1 FROM note WHERE "
+                 "recording=recording.id)");
     while (q.next())
         out << q.value(0).toString();
     return out;

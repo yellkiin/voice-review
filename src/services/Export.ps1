@@ -62,19 +62,21 @@ function Get-ReportLines($Items, [string]$Stage) {
             $index++
             $first = [long]$entry.start_sample
             $last = [long]$entry.end_sample
-            if ($null -eq $entry.start_sample -or $first -lt 0 -or $last -le $first) { throw '录音区间无效。' }
+            $textOnly=$entry.audio_unavailable -eq $true
+            if ($null -eq $entry.start_sample -or $null -eq $entry.end_sample -or $first -lt 0 -or
+                $last -lt $first -or ($textOnly -ne ($last -eq $first))) { throw '录音区间无效。' }
             $session=$null
             $recording=[string]$entry.recording_id
-            if ($kind -eq 'clip' -and $recording -and $sessions.ContainsKey($recording)) {
+            if (!$textOnly -and $kind -eq 'clip' -and $recording -and $sessions.ContainsKey($recording)) {
                 foreach ($candidate in $sessions[$recording]) {
                     if ($first -ge $candidate.First -and $last -le $candidate.Last) { $session=$candidate; break }
                 }
             }
             $own=@()
-            if (!$session -or $null -eq $entry.keep_clip_file -or $entry.keep_clip_file) {
+            if (!$textOnly -and (!$session -or $null -eq $entry.keep_clip_file -or $entry.keep_clip_file)) {
                 $own=@(Copy-ReportAudio $entry $first $last $Stage $index)
             }
-            if ($recording -and $kind -eq 'full') {
+            if (!$textOnly -and $recording -and $kind -eq 'full') {
                 if (!$sessions.ContainsKey($recording)) { $sessions[$recording]=[Collections.Generic.List[object]]::new() }
                 $sessions[$recording].Add([pscustomobject]@{First=$first;Last=$last;Volumes=$own})
             }
@@ -82,7 +84,8 @@ function Get-ReportLines($Items, [string]$Stage) {
             if ($entry.host) { New-ReportLine Normal ('宿主　' + $entry.host) }
             if ($entry.location) { New-ReportLine Normal ('原文位置　' + $entry.location) }
             if ($entry.state) { New-ReportLine Normal ('定位状态　' + $entry.state) }
-            New-ReportLine Normal ('录音区间　{0} – {1}　[{2}, {3}) 样本' -f (Format-SampleTime $first),(Format-SampleTime $last),$first,$last)
+            if ($textOnly) { New-ReportLine Normal '音频不可用，保留原文与文字批注。' }
+            else { New-ReportLine Normal ('录音区间　{0} – {1}　[{2}, {3}) 样本' -f (Format-SampleTime $first),(Format-SampleTime $last),$first,$last) }
             if ($entry.quote) {
                 New-ReportLine Label '选中时的原文'
                 New-ReportLine Normal ([string]$entry.quote)

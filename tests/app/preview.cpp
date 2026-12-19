@@ -1,4 +1,5 @@
 #include "app/sidebar.hpp"
+#include "app/export_dialog.hpp"
 #include "audio/stream.hpp"
 #include "store.hpp"
 #include <QApplication>
@@ -7,6 +8,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QImage>
+#include <QLineEdit>
 #include <QSettings>
 #include <QPushButton>
 #include <QTabWidget>
@@ -29,8 +31,9 @@ int main(int argc, char** argv) {
     QApplication app(argc, argv);
     const auto page = app.arguments().value(2, "sidebar");
     if (app.arguments().size() < 2 || app.arguments().size() > 3 ||
-        !QStringList{"sidebar", "settings", "guide"}.contains(page)) {
-        std::fprintf(stderr, "Usage: sidebar_preview <output.png> [sidebar|settings|guide]\n");
+        !QStringList{"sidebar", "settings", "guide", "empty", "export", "dark"}.contains(page)) {
+        std::fprintf(stderr,
+                     "Usage: sidebar_preview <output.png> [sidebar|settings|guide|empty|export|dark]\n");
         return 2;
     }
     PreviewWindows windows;
@@ -48,9 +51,10 @@ int main(int argc, char** argv) {
         prefs.setValue("model", "large-v3-turbo-q5_0");
     prefs.setValue("hotMods", MOD_CONTROL | MOD_ALT | MOD_SHIFT);
     prefs.setValue("hotKey", int('Y'));
-    app.styleHints()->setColorScheme(Qt::ColorScheme::Light);
+    app.styleHints()->setColorScheme(page == "dark" ? Qt::ColorScheme::Dark : Qt::ColorScheme::Light);
     try {
-        {
+        QList<Note> notes;
+        if (page != "empty") {
             Store db(project.path());
             const QString doc = project.filePath("实验报告初稿.md");
             QFile source(doc);
@@ -76,12 +80,17 @@ int main(int argc, char** argv) {
             db.addTranscript(last, "这里补一下时间单位，读图会更清楚。", "local");
             db.correct(last, "请在图 2 横轴标注单位“秒”，并在图注中说明采样间隔。");
             db.closeRecording(full, end);
+            notes = db.items(doc);
         }
         Sidebar sidebar(project.path());
         sidebar.setAttribute(Qt::WA_DontShowOnScreen, true);
         sidebar.show();
         QWidget* subject = &sidebar;
-        if (page != "sidebar") {
+        if (page == "export") {
+            subject = new ExportDialog(notes, {}, std::nullopt, "D:/Reports", &sidebar);
+            subject->findChild<QLineEdit*>("exportDirectory")->setText(QStringLiteral("D:\\审阅报告"));
+            subject->show();
+        } else if (page == "guide" || page == "settings") {
             auto* button =
                 sidebar.findChild<QPushButton*>(page == "guide" ? "openGuide" : "openSettings");
             button->click();

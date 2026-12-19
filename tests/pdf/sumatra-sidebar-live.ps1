@@ -1,5 +1,6 @@
 ﻿param([Parameter(Mandatory)][int]$WindowId, [Parameter(Mandatory)][ValidateSet('ready','start','stop','restored')][string]$Action)
 $ErrorActionPreference='Stop'
+[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
 $root=[Windows.Automation.AutomationElement]::FromHandle([intptr]$WindowId)

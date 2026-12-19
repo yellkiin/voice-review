@@ -329,6 +329,40 @@ int64_t readableSamples(const fs::path& dir) {
         throw;
     }
 }
+struct ClipReader::State {
+    fs::path directory;
+    flac::Id id;
+    int64_t position, end, chunkStart;
+    std::vector<int16_t> pcm;
+    State(const fs::path& dir, int64_t first, int64_t last)
+        : directory(dir), id(loadId(dir)), position(first), end(last),
+          chunkStart(startingChunk(dir, first)) {}
+};
+ClipReader::ClipReader(const fs::path& directory, int64_t first, int64_t end) {
+    if (first < 0 || end <= first)
+        throw std::runtime_error("录音区间无效");
+    state_ = std::make_unique<State>(directory, first, end);
+}
+ClipReader::~ClipReader() = default;
+size_t ClipReader::read(std::span<int16_t> output) {
+    auto& s = *state_;
+    const auto capacity = output.size();
+    while (!output.empty() && s.position < s.end) {
+        if (s.position >= s.chunkStart + int64_t(s.pcm.size())) {
+            s.chunkStart += int64_t(s.pcm.size());
+            s.pcm = readChunk(chunkPath(s.directory, s.chunkStart), s.id, s.chunkStart);
+        }
+        const auto index = s.position - s.chunkStart;
+        if (index >= int64_t(s.pcm.size()))
+            throw std::runtime_error("录音片段缺失");
+        const auto count =
+            std::min({output.size(), s.pcm.size() - size_t(index), size_t(s.end - s.position)});
+        std::copy_n(s.pcm.data() + index, count, output.data());
+        output = output.subspan(count);
+        s.position += int64_t(count);
+    }
+    return capacity - output.size();
+}
 void renderWave(const fs::path& dir, int64_t first, int64_t end, const fs::path& output,
                 std::stop_token cancel) {
     if (first < 0 || end <= first || end - first > (std::numeric_limits<uint32_t>::max() - 36) / 2)
@@ -336,7 +370,7 @@ void renderWave(const fs::path& dir, int64_t first, int64_t end, const fs::path&
     if (output.extension() != L".wav" && output.extension() != L".WAV" &&
         fs::weakly_canonical(output.parent_path()) == fs::weakly_canonical(dir))
         throw std::runtime_error("Output would overwrite recording data");
-    auto id = loadId(dir);
+    ClipReader reader(dir, first, end);
     AtomicFile destination(output);
     uint32_t byteCount = static_cast<uint32_t>(end - first) * 2;
     std::array<uint8_t, 44> header{};
@@ -357,15 +391,14 @@ void renderWave(const fs::path& dir, int64_t first, int64_t end, const fs::path&
     std::memcpy(header.data() + 36, "data", 4);
     put(40, byteCount, 4);
     destination.write(header.data(), header.size());
-    for (int64_t pos = startingChunk(dir, first); pos < end;) {
+    std::array<int16_t, 16384> samples;
+    for (;;) {
         if (cancel.stop_requested())
             throw std::runtime_error("任务已取消");
-        auto pcm = readChunk(chunkPath(dir, pos), id, pos);
-        int64_t next = pos + static_cast<int64_t>(pcm.size());
-        int64_t lo = std::max(first, pos), hi = std::min(end, next);
-        if (lo < hi)
-            destination.write(pcm.data() + (lo - pos), static_cast<size_t>(hi - lo) * 2);
-        pos = next;
+        auto count = reader.read(samples);
+        if (!count)
+            break;
+        destination.write(samples.data(), count * sizeof(int16_t));
     }
     destination.finish();
     destination.publish(true);

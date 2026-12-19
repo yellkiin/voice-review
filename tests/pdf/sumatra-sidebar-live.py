@@ -43,9 +43,11 @@ def window_where(predicate):
 
 def control(window, action):
     script = Path(__file__).with_suffix(".ps1")
-    subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-                    "-File", str(script), "-WindowId", str(window), "-Action", action],
-                   check=True, timeout=11, creationflags=subprocess.CREATE_NO_WINDOW)
+    result = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                             "-File", str(script), "-WindowId", str(window), "-Action", action],
+                            capture_output=True, timeout=11, creationflags=subprocess.CREATE_NO_WINDOW)
+    if result.returncode:
+        raise AssertionError(result.stderr.decode("utf-8", errors="replace"))
 
 
 def focus_reader(window):
@@ -179,6 +181,11 @@ def run(application, directory):
                 try:
                     control(panel, "start")
                     time.sleep(0.65)
+                    if not win32gui.IsWindowVisible(panel):
+                        print("The fixture lost sidebar visibility. Restoring the isolated reader.",
+                              "Reader active:", win32gui.GetForegroundWindow() == reader, flush=True)
+                        focus_reader(reader)
+                        wait_for(lambda: win32gui.IsWindowVisible(panel), timeout=2)
                     control(panel, "stop")
                     saved = wait_for(lambda: inspect_recording(db, source), timeout=7)
                 finally:

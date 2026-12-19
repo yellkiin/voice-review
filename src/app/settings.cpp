@@ -113,6 +113,8 @@ SettingsDialog::SettingsDialog(QSettings& preferences, SettingsActions actions, 
     field(recording, "选区批注快捷键", shortcut_);
     hint(recording, "点上方输入框，按下一个英文字母和 Ctrl、Alt 或 Shift "
                     "的组合。在原文窗口按一次开始批注，再按一次结束。");
+    hint(recording, "已绑定的原文窗口可用 Ctrl+Alt+G "
+                    "开始或结束全局录音。若把这个组合设为选区快捷键，选区批注优先。");
     recording->addStretch();
 
     auto* speech = page(tabs_, "语音转写");
@@ -192,7 +194,7 @@ SettingsDialog::SettingsDialog(QSettings& preferences, SettingsActions actions, 
     setStyleSheet(
         "QTabWidget::pane{border:1px solid palette(mid);border-radius:6px;background:palette(base)}"
         "QTabBar::tab{padding:8px 11px;border-bottom:2px solid transparent}"
-        "QTabBar::tab:selected{border-bottom:2px solid #4479d7;font-weight:600}"
+        "QTabBar::tab:selected{border-bottom:2px solid #198475;font-weight:600}"
         "QScrollArea{border:0;padding:0} QWidget#settingsPage{background:palette(base)} "
         "QLabel#settingsField{font-weight:600}");
 }

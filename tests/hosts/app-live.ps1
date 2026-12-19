@@ -24,6 +24,8 @@ public static class VoiceReviewFixture {
     [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr window,IntPtr after,int x,int y,int width,int height,uint flags);
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr window);
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr w);
+    [DllImport("user32.dll",CharSet=CharSet.Unicode)] private static extern IntPtr GetProp(IntPtr w,string name);
     [StructLayout(LayoutKind.Sequential)] private struct Rect { public int left,top,right,bottom; }
     [StructLayout(LayoutKind.Sequential)] private struct Point { public int x,y; }
     [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr window,out Rect rect);
@@ -72,7 +74,8 @@ public static class VoiceReviewFixture {
         IntPtr result=IntPtr.Zero;
         EnumWindows((h,a)=>{int found; GetWindowThreadProcessId(h,out found);if(found!=pid)return true;
             var text=new StringBuilder(300);GetWindowText(h,text,text.Capacity);
-            if(text.ToString()!=title)return true;result=h;return false;},IntPtr.Zero);
+            if(text.ToString()!=title || GetProp(h,"VoiceReview.Sidebar.Window")==IntPtr.Zero)return true;
+            result=h;return false;},IntPtr.Zero);
         return result;
     }
 }
@@ -127,6 +130,12 @@ function Wait-Element([string]$Match,[string]$Type='', [bool]$Enabled=$false) {
     $script:expectedElement=$Match
     for($i=0;$i -lt 30;$i++){
         if($script:voice.HasExited){throw "Sidebar exited with code $($script:voice.ExitCode) before [$Match]"}
+        if(![VoiceReviewFixture]::IsWindowVisible($script:window) -and $doc -and $nativeWord -and
+           [VoiceReviewFixture]::ShowsFile([intptr]$nativeWord,[IO.Path]::GetFileNameWithoutExtension($file))) {
+            [void][VoiceReviewFixture]::SetForegroundWindow([intptr]$nativeWord)
+            $null=[VoiceReviewFixture]::ShowWindow($script:window,4)
+            $script:root=[Windows.Automation.AutomationElement]::FromHandle($script:window)
+        }
         try {$el=Element $Match $Type $Enabled}
         catch [System.Windows.Automation.ElementNotAvailableException] {
             $script:root=[Windows.Automation.AutomationElement]::FromHandle($script:window)
@@ -137,7 +146,7 @@ function Wait-Element([string]$Match,[string]$Type='', [bool]$Enabled=$false) {
     }
     $seen=$script:root.FindAll([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.Condition]::TrueCondition)
     $labels=@($seen | ForEach-Object {$_.Current.Name} | Where-Object {$_})
-    throw "Missing [$Match $Type]. Sidebar: $($labels -join ' / ')"
+    throw "Missing [$Match $Type]. Visible=$([VoiceReviewFixture]::IsWindowVisible($script:window)), foreground=$([VoiceReviewFixture]::GetForegroundWindow()), expected=$nativeWord. Sidebar: $($labels -join ' / ')"
 }
 function Press([string]$Label) {
     $el=Wait-Element $Label 'Button' $true
@@ -177,7 +186,7 @@ function Bind-FixtureWindow([int]$WordWindow) {
 }
 function Read-Database([string]$Mode) {
     $source=@'
-import json, os, sqlite3, sys, wave
+import json, os, sqlite3, sys
 from pathlib import Path
 db, mode, path = sys.argv[1:]
 with sqlite3.connect(Path(db).as_uri() + "?mode=ro", uri=True) as connection:
@@ -218,11 +227,7 @@ with sqlite3.connect(Path(db).as_uri() + "?mode=ro", uri=True) as connection:
         assert recordings[0][0]==1 and recordings[0][1]>=full[2]>clip[2], (full,clip)
         assert clip[5]=="fixture-revision-v1" and full[6]==clip[6]==0
         playback=Path(db).parent/"tmp"/"playback.wav"
-        if mode=="reopened":
-            assert not playback.exists(), "playback cache survived closing the application"
-        else:
-            with wave.open(str(playback),"rb") as f:
-                assert (f.getframerate(),f.getsampwidth(),f.getnchannels(),f.getnframes())==(16000,2,1,clip[2]-clip[1])
+        assert not playback.exists(), "streaming playback created a full temporary WAV"
     print(json.dumps({"mode":mode,"recording_samples":recordings[0][1],"clip_start":clip[1],"clip_end":clip[2]}))
 '@
     $checker=Join-Path $fixtureDir 'verify.py'
@@ -363,10 +368,22 @@ try {
         $null=Wait-Element '正在录制这条批注'
         foreach($part in 1,2){
             Start-Sleep -Milliseconds 250
-            Press '开始全局录音'
+            if($part -eq 1){
+                Press '开始全局录音'
+            }else{
+                if(![VoiceReviewFixture]::FocusFixture($target)){throw 'Cannot focus the isolated Word document'}
+                [Windows.Forms.SendKeys]::SendWait('^%g')
+            }
             $null=Wait-Element '结束全局录音' 'Button'
             Start-Sleep -Milliseconds 350
-            Press '结束全局录音'
+            if($part -eq 1){
+                Press '结束全局录音'
+            }else{
+                if(![VoiceReviewFixture]::FocusFixture($target)){throw 'Word fixture lost foreground'}
+                Start-Sleep -Milliseconds 120
+                if([VoiceReviewFixture]::GetForegroundWindow() -ne $target){throw 'Word fixture lost focus before the stop key'}
+                [Windows.Forms.SendKeys]::SendWait('^%g')
+            }
             $null=Wait-Element '*选区批注继续*'
         }
         Start-Sleep -Milliseconds 300
@@ -377,13 +394,17 @@ try {
         Stop-FixtureApp
         return
     }
+    if(![VoiceReviewFixture]::FocusFixture([intptr]$doc.ActiveWindow.Hwnd)){throw 'Cannot focus the isolated Word document'}
     $doc.Range(13,19).Select()
-    $null=[VoiceReviewFixture]::SetForegroundWindow([intptr]$doc.ActiveWindow.Hwnd)
     $null=Wait-Element '*13*repeat*'
     [VoiceReviewFixture]::LimitMicrophone($script:window)
     Press '开始全局录音'
     $null=Wait-Element '结束全局录音' 'Button'
     Start-Sleep -Milliseconds 550
+    $doc.Range(13,19).Select()
+    if($doc.ActiveWindow.Selection.Start -ne 13 -or $doc.ActiveWindow.Selection.End -ne 19){
+        throw 'The Word fixture selection changed before capture'
+    }
     Press '开始选区批注'
     $null=Wait-Element '正在录制这条批注'
     Start-Sleep -Milliseconds 950
@@ -392,6 +413,9 @@ try {
     Read-Database 'ongoing'
     Press '回听'
     $null=Wait-Element '正在回听*'
+    Press '暂停'
+    $null=Wait-Element '回听进度' 'Slider' $true
+    Press '继续'
     $edit=Wait-Element '人工修订' 'Edit' $true
     try { $edit.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).SetValue('fixture-revision-v1') }
     catch {
@@ -415,7 +439,7 @@ try {
     if($revision.Trim() -ne 'fixture-revision-v1'){throw 'Revision did not reload in the editor'}
     Read-Database 'reopened'
     Stop-FixtureApp
-    'PASS real sidebar: global and clip, continuous global capture, playback WAV, revision and clean restart'
+    'PASS real sidebar: global and clip, continuous global capture, streamed playback, revision and clean restart'
     if($CheckReplacement) {
         $discard=0;$doc.Close([ref]$discard);$doc=$null;$word.Quit([ref]$discard);$word=$null
         # Preserve identical bytes at the original path, but create a genuinely new file.

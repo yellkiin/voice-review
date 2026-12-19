@@ -3,6 +3,7 @@
 #include <QPoint>
 #include <QRect>
 #include <functional>
+#include <optional>
 #include <vector>
 class Follower {
   public:
@@ -13,6 +14,9 @@ class Follower {
         return target_;
     }
     void align(bool expand = false);
+    void rememberPosition();
+    void resetPosition();
+    void keepAbove();
     void fold();
     void setCompactCallback(std::function<void(bool)> callback) {
         compact_ = std::move(callback);
@@ -31,5 +35,6 @@ class Follower {
     std::vector<HWINEVENTHOOK> hooks_;
     enum class Layout { Automatic, Toolbar, Sidebar };
     Layout layout_ = Layout::Automatic;
+    std::optional<QPoint> offset_;
     bool suspended_ = false;
 };

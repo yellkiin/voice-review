@@ -40,18 +40,38 @@ namespace VoiceReview {
                 if (!Write(ref cred, 0)) throw new Win32Exception(Marshal.GetLastWin32Error());
             } finally { Marshal.ZeroFreeCoTaskMemUnicode(secret); }
         }
+        static IntPtr Open(string provider) {
+            IntPtr handle;
+            if (Read(TargetFor(provider), 1, 0, out handle)) return handle;
+            int code = Marshal.GetLastWin32Error();
+            if (code == 1168) return IntPtr.Zero;
+            throw new Win32Exception(code);
+        }
+        public static bool Has(string provider) {
+            var handle = Open(provider);
+            if (handle == IntPtr.Zero) return false;
+            // The dialog only needs presence. Never convert the saved blob to editable text.
+            try {
+                var cred = (Credential)Marshal.PtrToStructure(handle, typeof(Credential));
+                return cred.CredentialBlobSize > 0;
+            } finally { CredFree(handle); }
+        }
         public static string Get() { return Get("deepseek"); }
         public static string Get(string provider) {
-            IntPtr handle;
-            if (!Read(TargetFor(provider), 1, 0, out handle)) {
-                int code = Marshal.GetLastWin32Error();
-                if (code == 1168) return null;
-                throw new Win32Exception(code);
-            }
+            var handle = Open(provider);
+            if (handle == IntPtr.Zero) return null;
             try {
                 var cred = (Credential)Marshal.PtrToStructure(handle, typeof(Credential));
                 return Marshal.PtrToStringUni(cred.CredentialBlob, (int)cred.CredentialBlobSize / 2);
             } finally { CredFree(handle); }
+        }
+    }
+    public static class KeyPrompt {
+        [DllImport("user32.dll", CharSet=CharSet.Unicode, ExactSpelling=true)]
+        static extern IntPtr SendMessageW(IntPtr window, int msg, IntPtr param, string value);
+        public static void ShowSavedHint(IntPtr textBox) {
+            // EM_SETCUEBANNER with focus. The placeholder never becomes part of the value.
+            SendMessageW(textBox, 0x1501, new IntPtr(1), new string('\u2022', 12));
         }
     }
 }

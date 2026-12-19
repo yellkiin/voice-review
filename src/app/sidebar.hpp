@@ -59,6 +59,7 @@ class Sidebar : public QWidget {
     std::unique_ptr<voice::HostHighlights> highlights_;
     QPointer<PdfReader> pdf_;
     std::shared_ptr<SumatraReview> sumatra_;
+    QString pendingPdfNote_;
     QTimer sumatraSync_;
     QPointer<GuideDialog> guide_;
     std::optional<voice::Selection> frozen_;
@@ -72,6 +73,12 @@ class Sidebar : public QWidget {
     Playback* playback_;
     bool showingPlaybackStatus_ = false;
     bool selecting_ = false;
+    struct PanelDrag {
+        QPointer<QWidget> source;
+        QPoint press, origin;
+        bool moving = false;
+        bool exclusive = false;
+    } drag_;
     QPushButton* selectionPopup_{};
     QWidget *body_ = nullptr, *rail_ = nullptr;
     QLabel *file_, *selection_, *status_, *time_, *raw_, *quote_;

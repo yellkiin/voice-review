@@ -5,12 +5,17 @@
 #include <QFile>
 #include <QImage>
 #include <QLabel>
+#include <QComboBox>
+#include <QTextEdit>
+#include <QToolButton>
+#include <QMenu>
 #include <QListWidget>
 #include <QMouseEvent>
 #include <QProcess>
 #include <QPushButton>
 #include <QScrollArea>
 #include <QScrollBar>
+#include <QScreen>
 #include <QSpinBox>
 #include <QTemporaryDir>
 #include <QTextDocumentFragment>
@@ -67,9 +72,9 @@ void writePdf(const QString& path, bool changed = false, bool large = false) {
     auto bytes = makePdf(changed, large);
     require(file.open(QIODevice::WriteOnly) && file.write(bytes) == bytes.size(), "write fixture");
 }
-void drag(QWidget* page, QPointF a, QPointF b) {
+void drag(QWidget* page, QPointF a, QPointF b, Qt::KeyboardModifiers mods = {}) {
     auto send = [&](QEvent::Type type, QPointF pos, Qt::MouseButton button, Qt::MouseButtons buttons) {
-        QMouseEvent event(type, pos, page->mapToGlobal(pos), button, buttons, Qt::NoModifier);
+        QMouseEvent event(type, pos, page->mapToGlobal(pos), button, buttons, mods);
         QApplication::sendEvent(page, &event);
     };
     send(QEvent::MouseButtonPress, a, Qt::LeftButton, Qt::LeftButton);
@@ -219,6 +224,173 @@ void longPage(const QString& path) {
             viewport, QPoint(qRound(330. * page->width() / 640), qRound(235. * page->height() / 1000)))),
         "revealed duplicate scrolled into view");
 }
+void nativeOpen(const QString& path, const QString& project) {
+    QCoreApplication::setOrganizationName("VoiceReviewFixture");
+    QCoreApplication::setApplicationName("SumatraOpen");
+    {
+        Store store(project);
+        const auto recording = store.begin(path, false);
+        auto quads = QByteArray("[[0,30,122,95,122,30,108,95,108]]")
+                         .toBase64(QByteArray::Base64UrlEncoding | QByteArray::OmitTrailingEquals);
+        auto digest = QString::fromStdWString(voice::fileContentDigest(path.toStdWString()));
+        auto note = store.addClip(recording, path, "第 1 页", "repeat",
+                                  "sum1/" + digest + "/" + QString::fromLatin1(quads), 0, "SumatraPDF");
+        store.finish(note, 16);
+        store.closeRecording(recording, 16);
+    }
+    Sidebar panel(project);
+    panel.show();
+    SumatraReview review(path, project);
+    auto* docs = panel.findChild<QComboBox*>();
+    auto* clip = panel.findChild<QPushButton*>("compactClip");
+    require(!clip->isEnabled(), "history should not start recording until opened");
+    struct Cleanup {
+        SumatraReview& review;
+        ~Cleanup() {
+            if (const auto w = review.window()) {
+                PostMessageW(w, WM_CLOSE, 0, 0);
+                for (int i = 0; i < 80 && IsWindow(w); ++i)
+                    QThread::msleep(25);
+            }
+        }
+    } cleanup{review};
+    panel.openFile(path);
+    HWND reader = nullptr;
+    for (int i = 0; i < 120 && !reader; ++i) {
+        QThread::msleep(50);
+        reader = review.window();
+    }
+    require(reader, "SumatraPDF window missing");
+    ShowWindow(reader, SW_MINIMIZE);
+    // Simulate the shell activating another window while the PDF is loading.
+    SendMessageW(reinterpret_cast<HWND>(panel.winId()), Follower::eventMessage, EVENT_SYSTEM_FOREGROUND,
+                 reinterpret_cast<LPARAM>(GetShellWindow()));
+    require(clip->isEnabled(), "exact background reader missed because it lacked focus");
+    panel.openFile(path);
+    spin(300);
+    require(!IsIconic(reader) && reader == review.window(), "reopening did not restore same PDF");
+    auto closeReader = [&] {
+        auto w = review.window();
+        require(w, "native reader vanished before close");
+        PostMessageW(w, WM_CLOSE, 0, 0);
+        for (int i = 0; i < 80 && (IsWindow(w) || clip->isEnabled()); ++i)
+            spin(50);
+        if (IsWindow(w) || clip->isEnabled())
+            std::fprintf(stderr, "after WM_CLOSE reader live=%d clip enabled=%d first=%d\n", IsWindow(w),
+                         int(clip->isEnabled()), int(w == reader));
+        require(!IsWindow(w) && !clip->isEnabled(), "closing Sumatra left a stale binding");
+    };
+    closeReader();
+    docs->activated(docs->findData(path));
+    for (int i = 0; i < 120 && !clip->isEnabled(); ++i)
+        spin(50);
+    require(review.window() && clip->isEnabled(), "choosing current PDF from history did not open it");
+    closeReader();
+    panel.findChild<QPushButton*>("locateOriginal")->click();
+    for (int i = 0; i < 120 && !clip->isEnabled(); ++i)
+        spin(50);
+    require(review.window() && clip->isEnabled() &&
+                panel.findChild<QLabel*>("status")->text().contains("已定位到 SumatraPDF"),
+            "locating a saved PDF annotation requested manual rebinding");
+}
+void floatingSidebar(const QString& path, const QString& project) {
+    QCoreApplication::setOrganizationName("VoiceReviewFixture");
+    QCoreApplication::setApplicationName("FloatingSidebar");
+    {
+        Store store(project);
+        auto rec = store.begin(path, true);
+        store.closeRecording(rec, 16);
+        store.correct(rec, "Select this correction");
+    }
+    Sidebar panel(project);
+    panel.show();
+    panel.openFile(path, true);
+    auto* reader = activePdf(path);
+    auto w = reinterpret_cast<HWND>(panel.winId());
+    auto source = reinterpret_cast<HWND>(reader->winId());
+    auto hostEvent = [&](UINT type, HWND target) {
+        SendMessageW(w, Follower::eventMessage, type, reinterpret_cast<LPARAM>(target));
+    };
+    auto visible = [&] {
+        return IsWindowVisible(w) && (GetWindowLongPtrW(w, GWL_EXSTYLE) & WS_EX_TOPMOST);
+    };
+    auto* expand = panel.findChild<QPushButton*>("expandToolbar");
+    if (expand->isVisible())
+        expand->click();
+    spin(100);
+    hostEvent(EVENT_SYSTEM_FOREGROUND, GetShellWindow());
+    require(visible(), "a transient foreign foreground window hid the sidebar");
+    hostEvent(EVENT_SYSTEM_MINIMIZESTART, source);
+    require(visible(), "minimizing the document hid the sidebar");
+    SetWindowPos(w, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    hostEvent(EVENT_SYSTEM_FOREGROUND, source);
+    require(visible(), "returning to the reader did not restore topmost");
+
+    auto movePanel = [&](QWidget* area, QPoint delta, Qt::KeyboardModifiers mods = {}) {
+        const auto from = area->rect().center();
+        const auto before = panel.pos();
+        drag(area, from, from + delta, mods);
+        const auto moved = panel.pos();
+        if ((moved - before - delta).manhattanLength() > 2)
+            std::fprintf(stderr,
+                         "drag %s.%s (%d,%d) -> (%d,%d), size %dx%d expected %+d,%+d work %dx%d\n",
+                         area->metaObject()->className(), qPrintable(area->objectName()), before.x(),
+                         before.y(), moved.x(), moved.y(), panel.width(), panel.height(), delta.x(),
+                         delta.y(), panel.screen()->availableGeometry().width(),
+                         panel.screen()->availableGeometry().height());
+        require((moved - before - delta).manhattanLength() <= 2, "dragging attached panel failed");
+        hostEvent(EVENT_OBJECT_LOCATIONCHANGE, source);
+        require((panel.pos() - moved).manhattanLength() <= 2, "drag snapped back to default position");
+    };
+    panel.move(panel.screen()->availableGeometry().topLeft() + QPoint(120, 0));
+    movePanel(panel.findChild<QLabel*>("sectionTitle"), {25, 0});
+    movePanel(panel.findChild<QListWidget*>()->viewport(), {25, 0});
+    movePanel(panel.findChild<QComboBox*>(), {30, 0});
+    auto* editor = panel.findChild<QTextEdit*>();
+    auto* viewport = editor->viewport();
+    auto before = panel.pos();
+    drag(viewport, {5, 9}, {77, 9});
+    require(editor->textCursor().hasSelection() && panel.pos() == before,
+            "selecting a revision moved the sidebar");
+    movePanel(viewport, {-25, 0}, Qt::AltModifier);
+    QToolButton* more = nullptr;
+    for (auto* b : panel.findChildren<QToolButton*>())
+        if (b->menu() && b->isVisible())
+            more = b;
+    require(more, "More menu missing");
+    movePanel(more, {-24, 0});
+    bool menuOpened = false;
+    QTimer::singleShot(60, more, [&] {
+        menuOpened = more->menu()->isVisible();
+        more->menu()->close();
+    });
+    drag(more, {4, 4}, {4, 4});
+    spin(90);
+    require(menuOpened, "clicking More after moving the sidebar did not open its menu");
+    movePanel(panel.findChild<QPushButton*>("primary"), {25, 0});
+    require(!panel.findChild<QPushButton*>("primary")->isDown(), "drag left recording button pressed");
+    auto* fold = panel.findChild<QPushButton*>("foldToolbar");
+    movePanel(fold, {-24, 0});
+    require(fold->isVisible() && !fold->isDown(), "drag was treated as a button click");
+    drag(fold, {6, 6}, {7, 6});
+    spin(30);
+    require(expand->isVisible(), "click after drag failed");
+    movePanel(expand, {30, 0});
+    movePanel(panel.findChild<QWidget*>("readingToolbar"), {30, 0});
+    require(expand->isVisible() && !expand->isDown(), "drag expanded the toolbar");
+    const auto pos = panel.pos();
+    const auto was = reader->pos();
+    reader->move(reader->pos() + QPoint(24, 0));
+    spin(80);
+    hostEvent(EVENT_OBJECT_LOCATIONCHANGE, source);
+    if (qAbs(panel.x() - pos.x() - 24) > 2)
+        std::fprintf(stderr, "source x %d -> %d, panel x %d -> %d\n", was.x(), reader->pos().x(),
+                     pos.x(), panel.x());
+    require(qAbs(panel.x() - pos.x() - 24) <= 2, "manual position stopped following the reader");
+    panel.findChild<QPushButton*>("compactHideToTray")->click();
+    hostEvent(EVENT_SYSTEM_FOREGROUND, source);
+    require(!IsWindowVisible(w), "foreground event overrode explicit hide to tray");
+}
 void closeSource(const QString& path, const QString& project) {
     QCoreApplication::setOrganizationName("VoiceReviewFixture");
     QCoreApplication::setApplicationName("PDF close");
@@ -244,7 +416,8 @@ void closeSource(const QString& path, const QString& project) {
     process.start(QCoreApplication::applicationDirPath() + "/VoiceReview.exe",
                   {"--smoke", "--project", project + "-shutdown", path});
     require(process.waitForFinished(10000) && process.exitStatus() == QProcess::NormalExit &&
-                process.exitCode() == 0, "closing a live PDF on application shutdown");
+                process.exitCode() == 0,
+            "closing a live PDF on application shutdown");
 }
 void pendingMicrophone(const QString& path, const QString& project) {
     // Keep real HWNDs for the sidebar, but leave the interactive desktop alone.
@@ -519,6 +692,16 @@ int main(int argc, char** argv) {
         QTemporaryDir dir;
         const QString path = dir.filePath("重复原句.pdf");
         writePdf(path);
+        if (app.arguments().contains("--sumatra")) {
+            nativeOpen(path, dir.filePath("native"));
+            std::puts("PASS background PDF, restore, close, recent documents and locating a saved note");
+            return 0;
+        }
+        if (app.arguments().contains("--floating")) {
+            floatingSidebar(path, dir.filePath("panel"));
+            std::puts("PASS floating sidebar, drag, toolbar, following and manual hide");
+            return 0;
+        }
         if (app.arguments().contains("--pending-microphone")) {
             pendingMicrophone(path, dir.filePath("pending"));
             return 0;

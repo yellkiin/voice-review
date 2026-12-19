@@ -152,6 +152,8 @@ function Set-ReviewKey($Options) {
     } else {
         Add-Type -AssemblyName System.Windows.Forms
         Add-Type -AssemblyName System.Drawing
+        [Windows.Forms.Application]::EnableVisualStyles()
+        $stored = [VoiceReview.Credentials]::Has($provider)
         $form = [Windows.Forms.Form]::new()
         try {
             $form.Text = "$provider API Key"
@@ -160,27 +162,35 @@ function Set-ReviewKey($Options) {
             $form.StartPosition = 'CenterScreen'
             $form.MaximizeBox = $false
             $form.MinimizeBox = $false
-            $form.ClientSize = [Drawing.Size]::new(390,125)
+            $form.Font = [Drawing.Font]::new('Microsoft YaHei UI',9)
+            $form.ClientSize = [Drawing.Size]::new(424,154)
             $label = [Windows.Forms.Label]::new()
-            $label.Text = '密钥保存在当前用户的 Windows 凭据管理器中。'
-            $label.SetBounds(14,12,365,22)
+            $label.Text = if ($stored) { "$provider 密钥已保存，输入新密钥可更换。" }
+                          else { "$provider 尚未设置密钥，请粘贴 API Key。" }
+            $label.SetBounds(16,14,392,23)
             $box = [Windows.Forms.TextBox]::new()
             $box.UseSystemPasswordChar = $true
-            $box.SetBounds(14,42,360,26)
+            $box.SetBounds(16,42,392,26)
+            $hint = [Windows.Forms.Label]::new()
+            $hint.Text = '仅保存在当前用户的 Windows 凭据管理器中。'
+            $hint.SetBounds(16,76,392,22)
             $save = [Windows.Forms.Button]::new()
-            $save.Text = '保存'
-            $save.SetBounds(215,82,75,28)
+            $save.Text = if ($stored) { '保存新密钥' } else { '保存' }
+            $save.SetBounds(217,108,100,30)
+            $save.Enabled = $false
+            $box.Add_TextChanged({ $save.Enabled = ![string]::IsNullOrWhiteSpace($box.Text) })
             $save.DialogResult = 'OK'
             $cancel = [Windows.Forms.Button]::new()
             $cancel.Text = '取消'
-            $cancel.SetBounds(300,82,75,28)
+            $cancel.SetBounds(326,108,82,30)
             $cancel.DialogResult = 'Cancel'
             $form.AcceptButton = $save
             $form.CancelButton = $cancel
-            $form.Controls.AddRange(@($label,$box,$save,$cancel))
+            $form.Controls.AddRange(@($label,$box,$hint,$save,$cancel))
             $form.ActiveControl = $box
+            if ($stored) { [VoiceReview.KeyPrompt]::ShowSavedHint($box.Handle) }
             if ($form.ShowDialog() -ne 'OK') { throw '已取消设置密钥。' }
-            $key = $box.Text
+            $key = $box.Text.Trim()
         } finally { $form.Dispose() }
     }
     [VoiceReview.Credentials]::Set($provider, $key)

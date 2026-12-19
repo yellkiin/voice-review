@@ -41,9 +41,13 @@ def window_where(predicate):
     return matches[0] if matches else None
 
 
-def control(window, action, reader, show_sidebar):
-    if not win32gui.IsWindowVisible(window):
-        show_sidebar()
+def floating(window):
+    assert win32gui.IsWindowVisible(window), "sidebar disappeared"
+    assert win32gui.GetWindowLong(window, win32con.GWL_EXSTYLE) & win32con.WS_EX_TOPMOST, "covered sidebar"
+
+
+def control(window, action):
+    floating(window)
     script = Path(__file__).with_suffix(".ps1")
     with subprocess.Popen(["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
                            "-File", str(script), "-WindowId", str(window), "-Action", action],
@@ -53,14 +57,35 @@ def control(window, action, reader, show_sidebar):
             if time.monotonic() > deadline:
                 result.kill()
                 raise AssertionError(f"Timeout during {action}")
-            # A focus change may hide the sidebar while the UIA client is starting.
-            if action != "start" and not win32gui.IsWindowVisible(window) and win32gui.IsWindow(reader):
-                show_sidebar()
+            floating(window)
             time.sleep(.1)
         if result.returncode:
-            raise AssertionError(f"visible={win32gui.IsWindowVisible(window)}, active reader="
-                                 f"{win32gui.GetForegroundWindow() == reader}: " +
-                                 result.stderr.read().decode("utf-8", errors="replace"))
+            raise AssertionError(result.stderr.read().decode("utf-8", errors="replace"))
+
+
+def pick_pdf(panel, pid, source):
+    script = Path(__file__).with_suffix(".ps1")
+    with subprocess.Popen(["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                           "-File", str(script), "-WindowId", str(panel), "-Action", "open"],
+                          creationflags=subprocess.CREATE_NO_WINDOW) as click:
+        picker = wait_for(lambda: window_where(lambda h: win32process.GetWindowThreadProcessId(h)[1] == pid
+                                                and win32gui.GetClassName(h) == "#32770"
+                                                and win32gui.IsWindowVisible(h)))
+        def filename():
+            edits = []
+            win32gui.EnumChildWindows(picker, lambda h, _: edits.append(h) if
+                                      win32gui.GetClassName(h) == "Edit" and win32gui.IsWindowVisible(h)
+                                      else None, None)
+            return edits[-1] if edits else None
+        try:
+            field = wait_for(filename)
+            win32gui.SendMessage(field, win32con.WM_SETTEXT, 0, str(source))
+            win32gui.PostMessage(picker, win32con.WM_COMMAND, win32con.IDOK, 0)
+            wait_for(lambda: not win32gui.IsWindowVisible(picker))
+            assert click.wait(4) == 0
+        finally:
+            if win32gui.IsWindow(picker):
+                win32gui.PostMessage(picker, win32con.WM_CLOSE, 0, 0)
 
 
 def focus_reader(window):
@@ -91,6 +116,7 @@ def focus_reader(window):
 
 def synthetic_pdf(source):
     with pymupdf.open() as doc:
+        doc.set_metadata({"title": "Research report - A [rev. 2]"})
         for index in range(3):
             page = doc.new_page(width=400, height=600)
             for y in (72, 250):
@@ -157,7 +183,7 @@ def check_highlights(mirror):
         assert len(hits) == 2 and first.y0 <= hits[0] <= first.y1 and second.y0 <= hits[1] <= second.y1, hits
 
 
-def run(application, directory):
+def run(application, directory, window_only):
     source, project = directory / "同页重复.pdf", directory / "review"
     db = project / "review.sqlite3"
     synthetic_pdf(source)
@@ -169,14 +195,19 @@ def run(application, directory):
         env["QT_PLUGIN_PATH"] = str(sdk / "plugins")
     env["QT_QPA_PLATFORM"] = "windows"
     saved = None
-    for attempt in range(2):
-        # The compatibility reader is not involved. Open the PDF through the normal CLI entry point.
-        app = subprocess.Popen([str(application), "--project", str(project), str(source)], env=env)
+    for attempt in range(1 if window_only else 2):
+        args = [str(application), "--project", str(project)]
+        if not window_only:
+            args.append(str(source))
+        app = subprocess.Popen(args, env=env)
         panel = reader = None
         try:
             panel = wait_for(lambda: window_where(lambda h: win32process.GetWindowThreadProcessId(h)[1] == app.pid
                                                   and ctypes.windll.user32.GetPropW(
                                                       ctypes.c_void_p(h), "VoiceReview.Sidebar.Window")))
+            wait_for(lambda: win32gui.IsWindowVisible(panel))
+            if window_only:
+                pick_pdf(panel, app.pid, source)
             mirror = wait_for(lambda: next(project.glob("pdf-review/*/*.pdf"), None))
             reader = wait_for(lambda: window_where(lambda h: win32gui.GetClassName(h) == "SUMATRA_PDF_FRAME"
                                                    and str(mirror).lower() in win32gui.GetWindowText(h).lower()))
@@ -187,29 +218,44 @@ def run(application, directory):
                                   (work[2] - work[0]) // 2, work[3] - work[1] - 45, win32con.SWP_NOZORDER)
             # Wait for the private viewer's canvas before activating a newly-created frame.
             wait_for(lambda: win32gui.FindWindowEx(reader, 0, "SUMATRA_PDF_CANVAS", None))
+            if window_only:
+                # Binding must work without a click in the viewer or relaunching the sidebar.
+                control(panel, "ready")
+                focus_reader(reader)
+                select_second(reader)
+                control(panel, "ready")
+                win32gui.ShowWindow(reader, win32con.SW_MAXIMIZE)
+                def panel_over_reader():
+                    x1, y1, x2, y2 = win32gui.GetWindowRect(panel)
+                    point = ((x1 + x2) // 2, (y1 + y2) // 2)
+                    return win32gui.GetAncestor(win32gui.WindowFromPoint(point), 2) == panel
+                wait_for(panel_over_reader)
+                select_second(reader)
+                control(panel, "ready")
+                assert panel_over_reader(), "maximized reader covered the toolbar after selection"
+                win32gui.ShowWindow(reader, win32con.SW_MINIMIZE)
+                time.sleep(.25)
+                floating(panel)
+                win32gui.ShowWindow(reader, win32con.SW_RESTORE)
+                control(panel, "ready")
+                assert hashlib.sha256(source.read_bytes()).digest() == digest
+                print("PASS Open File dialog, Sumatra auto-bind, selection, minimize, restore, original unchanged")
+                return
             focus_reader(reader)
-
-            def show_sidebar():
-                # Use the same project launch path as a reader reopening from the tray.
-                assert app.poll() is None, "The test process exited before it could be restored"
-                subprocess.run([str(application), "--project", str(project)], env=env,
-                               timeout=3, check=True)
-                wait_for(lambda: win32gui.IsWindowVisible(panel), timeout=2)
-
-            control(panel, "ready", reader, show_sidebar)
+            control(panel, "ready")
             if attempt == 0:
                 select_second(reader)
                 watchdog = threading.Timer(12, app.kill)
                 watchdog.start()
                 try:
-                    control(panel, "start", reader, show_sidebar)
+                    control(panel, "start")
                     time.sleep(0.65)
-                    control(panel, "stop", reader, show_sidebar)
+                    control(panel, "stop")
                     saved = wait_for(lambda: inspect_recording(db, source), timeout=7)
                 finally:
                     watchdog.cancel()
             else:
-                control(panel, "restored", reader, show_sidebar)
+                control(panel, "restored")
                 assert inspect_recording(db, source) == saved
             check_highlights(mirror)
             assert hashlib.sha256(source.read_bytes()).digest() == digest
@@ -239,7 +285,8 @@ def run(application, directory):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("application", type=Path)
+    parser.add_argument("--window-only", action="store_true", help="Exercise the file picker without recording")
     args = parser.parse_args()
     ctypes.windll.user32.SetThreadDpiAwarenessContext(ctypes.c_void_p(-4))
     with tempfile.TemporaryDirectory(prefix="VoiceReview-Sumatra-Sidebar-") as name:
-        run(args.application.resolve(), Path(name))
+        run(args.application.resolve(), Path(name), args.window_only)

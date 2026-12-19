@@ -10,6 +10,7 @@
 #include <QShortcut>
 #include "pdf/reader.hpp"
 #include "host/highlights.hpp"
+#include <QAbstractSlider>
 #include <QApplication>
 #include <QCloseEvent>
 #include <QCheckBox>
@@ -31,6 +32,7 @@
 #include <QProcess>
 #include <QPushButton>
 #include <QScrollArea>
+#include <QScreen>
 #include <QSignalBlocker>
 #include <QSet>
 #include <QStandardPaths>
@@ -48,6 +50,7 @@
 #include <objbase.h>
 #include <stdexcept>
 #include <algorithm>
+#include <utility>
 
 namespace {
 constexpr wchar_t sidebarWindowProperty[] = L"VoiceReview.Sidebar.Window";
@@ -105,6 +108,7 @@ Sidebar::Sidebar(QString project) : db_(project), jobs_(this, project) {
     setAttribute(Qt::WA_ShowWithoutActivating);
     resize(366, 688);
     buildUi();
+    qApp->installEventFilter(this);
     QFile::remove(db_.root() + "/tmp/playback.wav");
     auto recover = [this] {
         int failed = 0, recovered = 0;
@@ -176,6 +180,9 @@ Sidebar::Sidebar(QString project) : db_(project), jobs_(this, project) {
         status("快捷键已被占用，可在「设置 → 录音与快捷键」中更改");
     gestureTimer_.setInterval(85);
     connect(&gestureTimer_, &QTimer::timeout, this, [this] {
+        // A background reader may close without any change to the foreground window.
+        if (host_ && !IsWindow(host_))
+            closeSource();
         if (!host_ || GetAncestor(GetForegroundWindow(), GA_ROOT) != host_) {
             selecting_ = false;
             return;
@@ -205,6 +212,7 @@ Sidebar::Sidebar(QString project) : db_(project), jobs_(this, project) {
     updateControls();
 }
 Sidebar::~Sidebar() {
+    qApp->removeEventFilter(this);
     disconnect(qApp, nullptr, this, nullptr);
     if (globalShortcut_)
         UnregisterHotKey(reinterpret_cast<HWND>(winId()), globalShortcutId);
@@ -261,6 +269,7 @@ void Sidebar::setVisible(bool visible) {
         QWidget::setVisible(visible);
 }
 void Sidebar::hideToTray() {
+    drag_ = {};
     hiddenToTray_ = true;
     syncGlobalShortcut();
     follower_->suspend(true);
@@ -299,12 +308,63 @@ void Sidebar::restoreSidebar() {
     }
 }
 bool Sidebar::eventFilter(QObject* sender, QEvent* event) {
-    if (event->type() == QEvent::MouseButtonPress &&
-        static_cast<QMouseEvent*>(event)->button() == Qt::LeftButton && !host_ && windowHandle()) {
-        windowHandle()->startSystemMove();
+    const auto type = event->type();
+    if (type != QEvent::MouseButtonPress && type != QEvent::MouseMove &&
+        type != QEvent::MouseButtonRelease)
+        return false;
+    auto* area = qobject_cast<QWidget*>(sender);
+    if (!area || area->window() != this)
+        return false;
+    auto* mouse = static_cast<QMouseEvent*>(event);
+    const auto pointer = mouse->globalPosition().toPoint();
+    if (type == QEvent::MouseButtonPress && mouse->button() == Qt::LeftButton) {
+        // Text selection and seeking keep their usual gestures. Alt overrides them.
+        const bool exclusive = mouse->modifiers().testFlag(Qt::AltModifier);
+        drag_ = {};
+        if (!exclusive &&
+            (area == raw_ || area == search_ || search_->isAncestorOf(area) || area == correction_ ||
+             correction_->isAncestorOf(area) || qobject_cast<QAbstractSlider*>(area)))
+            return false;
+        drag_ = {area, pointer, pos(), false, exclusive};
+        // Delay controls that normally open a menu on press until the click is confirmed.
+        return exclusive || area == docs_ || qobject_cast<QToolButton*>(area);
+    }
+    if (!drag_.source)
+        return false;
+    if (type == QEvent::MouseMove && (mouse->buttons() & Qt::LeftButton)) {
+        const QPoint delta = pointer - drag_.press;
+        if (!drag_.moving && delta.manhattanLength() < QApplication::startDragDistance())
+            return drag_.exclusive;
+        if (!drag_.moving) {
+            if (auto* button = qobject_cast<QAbstractButton*>(drag_.source.data()))
+                button->setDown(false);
+            drag_.moving = true;
+        }
+        auto next = drag_.origin + delta;
+        if (auto* screen = QGuiApplication::screenAt(pointer)) {
+            const auto work = screen->availableGeometry();
+            next.setX(qBound(work.left(), next.x(), qMax(work.left(), work.right() + 1 - width())));
+            next.setY(qBound(work.top(), next.y(), qMax(work.top(), work.bottom() + 1 - height())));
+        }
+        move(next);
+        follower_->rememberPosition();
         return true;
     }
-    return QWidget::eventFilter(sender, event);
+    if (type == QEvent::MouseButtonRelease && mouse->button() == Qt::LeftButton) {
+        const auto drag = drag_;
+        drag_ = {};
+        if (drag.moving || drag.exclusive)
+            return true;
+        if (drag.source == docs_ && docs_->isEnabled()) {
+            docs_->showPopup();
+            return true;
+        }
+        if (auto* tool = qobject_cast<QToolButton*>(drag.source.data())) {
+            tool->showMenu();
+            return true;
+        }
+    }
+    return false;
 }
 void Sidebar::buildUi() {
     QApplication::setStyle(QStyleFactory::create("Fusion"));
@@ -325,7 +385,6 @@ void Sidebar::buildUi() {
     top->addSpacing(4);
     auto* heading = new QLabel("语音批注");
     heading->setObjectName("heading");
-    heading->installEventFilter(this);
     top->addWidget(heading);
     top->addStretch();
     auto* settingsButton = button("设置", top);
@@ -400,19 +459,26 @@ void Sidebar::buildUi() {
     files->addWidget(more);
     bounds->addLayout(files);
     connect(docs_, &QComboBox::activated, this, [this](int i) {
-        if (host_ && docs_->itemData(i).toString() == document_ &&
-            docs_->itemData(i, Qt::UserRole + 1).toString() == documentId_ && IsWindow(host_))
-            return;
+        const auto path = docs_->itemData(i).toString();
+        const auto id = docs_->itemData(i, Qt::UserRole + 1).toString();
         if (!recording_.isEmpty()) {
             status("请先结束当前录音，再切换文档");
             loadDocumentGroups();
             return;
         }
+        if (QFileInfo(path).suffix().compare("pdf", Qt::CaseInsensitive) == 0 && !id.isEmpty() &&
+            Store::fileIdentity(path) == id) {
+            guard([this, path] { openFile(path); });
+            loadDocumentGroups();
+            return;
+        }
+        if (host_ && path == document_ && id == documentId_ && IsWindow(host_))
+            return;
         ++selectionGeneration_;
         opening_.clear();
         openTimer_.stop();
-        document_ = docs_->itemData(i).toString();
-        documentId_ = docs_->itemData(i, Qt::UserRole + 1).toString();
+        document_ = path;
+        documentId_ = id;
         sourceBound_ = false;
         host_ = nullptr;
         gestureTimer_.stop();
@@ -627,6 +693,7 @@ void Sidebar::buildUi() {
         if (follower_)
             follower_->fold();
     });
+    menu_->addAction("恢复自动贴边", this, [this] { follower_->resetPosition(); });
     menu_->addSeparator();
     copyTranscript_ = menu_->addAction("原稿复制到修订稿", this, [this] {
         auto n = current();
@@ -651,7 +718,7 @@ void Sidebar::buildUi() {
                                      history.isEmpty() ? "尚未转写" : history.join("\n\n"));
         }
     });
-    menu_->addAction("重新绑定当前选区", this, run(&Sidebar::rebind));
+    auto* rebind = menu_->addAction("重新绑定当前选区", this, run(&Sidebar::rebind));
     menu_->addAction("在编辑器中查看候选位置…", this, [this] {
         auto n = current();
         if (!n || n->token.isEmpty() || !host_ || !checkSource()) {
@@ -677,8 +744,10 @@ void Sidebar::buildUi() {
     menu_->addAction("查看／离开回收站", this, &Sidebar::changeTrashView);
     auto* restore =
         menu_->addAction("还原这条批注", this, [this] { guard([this] { changeNote(true); }); });
-    connect(menu_, &QMenu::aboutToShow, this, [this, remove, restore] {
+    connect(menu_, &QMenu::aboutToShow, this, [this, remove, restore, rebind] {
         const auto n = current();
+        rebind->setVisible(!trash_ && host_ && n && n->kind == "clip" && n->end >= 0 &&
+                           list_->selectedItems().size() == 1);
         remove->setVisible(!trash_);
         restore->setVisible(trash_);
         remove->setEnabled(n && n->end >= 0 && list_->selectedItems().size() == 1);
@@ -712,7 +781,6 @@ void Sidebar::buildUi() {
     compactStatus_->setTextFormat(Qt::PlainText);
     compactStatus_->setObjectName("muted");
     compactStatus_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
-    compactStatus_->installEventFilter(this);
     compactTime_ = new QLabel("00:00");
     compactTime_->setObjectName("time");
     recordState->addWidget(compactStatus_, 1);
@@ -912,12 +980,41 @@ void Sidebar::openFile(const QString& file, bool compatibilityPdf) {
     }
     auto p = normal(file);
     auto ext = QFileInfo(p).suffix().toLower();
-    const bool nativePdf = ext == "pdf" && !compatibilityPdf && !SumatraReview::executable().isEmpty();
+    if (ext == "pdf" && !compatibilityPdf && SumatraReview::executable().isEmpty()) {
+        QMessageBox choice(QMessageBox::Question, "打开 PDF", "未找到 SumatraPDF，请选择阅读器。",
+                           QMessageBox::Cancel, this);
+        auto* locate = choice.addButton("选择 SumatraPDF.exe…", QMessageBox::AcceptRole);
+        auto* fallback = choice.addButton("使用兼容阅读器", QMessageBox::ActionRole);
+        choice.exec();
+        if (choice.clickedButton() == locate) {
+            auto exe = QFileDialog::getOpenFileName(this, "选择 SumatraPDF 程序", {},
+                                                    "SumatraPDF (SumatraPDF.exe)");
+            if (exe.isEmpty())
+                return;
+            if (QFileInfo(exe).fileName().compare("SumatraPDF.exe", Qt::CaseInsensitive) != 0) {
+                status("请选择 SumatraPDF.exe");
+                return;
+            }
+            settings_.setValue("sumatraExecutable", exe);
+        } else if (choice.clickedButton() == fallback)
+            compatibilityPdf = true;
+        else
+            return;
+    }
+    const bool nativePdf = ext == "pdf" && !compatibilityPdf;
+    if (nativePdf && sumatra_ && !opening_.isEmpty() && same(p, opening_)) {
+        foreground(GetForegroundWindow());
+        return;
+    }
     if (nativePdf && sumatra_ && sumatra_->isSource(p) && sumatra_->owns(host_) && sourceBound_ &&
         documentId_ == Store::fileIdentity(p)) {
         // Re-enter the current native reader with its zoom, viewport and selection intact.
+        if (IsIconic(host_))
+            ShowWindow(host_, SW_RESTORE);
         SetForegroundWindow(host_);
         show();
+        follower_->align();
+        follower_->keepAbove();
         return;
     }
     if (ext == "pdf" && !nativePdf) {
@@ -940,11 +1037,9 @@ void Sidebar::openFile(const QString& file, bool compatibilityPdf) {
         pdf_->onWindowChanged = [this, window] {
             if (host_ != window)
                 return;
-            if (IsIconic(window))
-                hide();
-            else {
+            if (!IsIconic(window)) {
                 if (GetForegroundWindow() == window)
-                    show();
+                    follower_->keepAbove();
                 follower_->align();
             }
         };
@@ -1008,10 +1103,13 @@ void Sidebar::openFile(const QString& file, bool compatibilityPdf) {
     documentId_ = Store::fileIdentity(p);
     sourceBound_ = !documentId_.isEmpty();
     opening_ = p;
+    pendingPdfNote_.clear();
     waitingForCode_ = false;
     openTimer_.start(250);
     refresh();
-    status("正在等待文档窗口…");
+    status(nativePdf ? "正在连接 SumatraPDF…" : "正在等待文档窗口…");
+    if (nativePdf)
+        foreground(GetForegroundWindow());
     QTimer::singleShot(15000, this, [this, p, gen = selectionGeneration_] {
         if (opening_ == p && gen == selectionGeneration_) {
             if (waitingForCode_) {
@@ -1020,7 +1118,9 @@ void Sidebar::openFile(const QString& file, bool compatibilityPdf) {
             }
             opening_.clear();
             openTimer_.stop();
-            status("请从“更多”绑定已打开的窗口");
+            updateControls();
+            status(sumatra_ ? "未找到对应的 SumatraPDF 窗口，请点「重新打开原文」重试"
+                            : "请从“更多”绑定已打开的窗口");
         }
     });
 }
@@ -1090,6 +1190,7 @@ void Sidebar::bind(HWND w) {
     host_ = w;
     syncGlobalShortcut();
     follower_->attach(w);
+    follower_->keepAbove();
     syncHighlights();
     if (!hiddenToTray_)
         gestureTimer_.start();
@@ -1097,17 +1198,38 @@ void Sidebar::bind(HWND w) {
 }
 void Sidebar::foreground(HWND w) {
     syncGlobalShortcut();
-    if (!w)
-        return;
-    if (!opening_.isEmpty() && sumatra_ && sumatra_->isSource(opening_) && sumatra_->owns(w)) {
+    if (host_ && !IsWindow(host_))
+        closeSource();
+    if (!opening_.isEmpty() && sumatra_) {
+        // A file picker or another application may still own the foreground. Match the
+        // exact review copy in any Sumatra frame, never a filename or a foreground guess.
+        auto reader = sumatra_->owns(w) ? w : sumatra_->window();
+        if (!reader || !FindWindowExW(reader, nullptr, L"SUMATRA_PDF_CANVAS", nullptr))
+            return;
+        const bool current =
+            sumatra_->isSource(opening_) && Store::fileIdentity(opening_) == documentId_;
         opening_.clear();
         openTimer_.stop();
-        bind(w);
-        show();
-        status("SumatraPDF 审阅副本 · 拖选原文，然后点开始选区批注");
+        if (!current) {
+            sourceBound_ = false;
+            updateControls();
+            status("打开期间原 PDF 已变化，请重新打开文件");
+            return;
+        }
+        bind(reader);
+        selection_->setText("已连接 SumatraPDF，选好原文后点开始选区批注");
+        status("SumatraPDF · 高亮保存在审阅副本");
+        if (!hiddenToTray_ && !IsIconic(reader) &&
+            GetForegroundWindow() == reinterpret_cast<HWND>(winId()))
+            SetForegroundWindow(reader);
+        if (!pendingPdfNote_.isEmpty()) {
+            auto id = std::exchange(pendingPdfNote_, {});
+            if (!hiddenToTray_ && id == selected_)
+                guard([this] { goTo(); });
+        }
         return;
     }
-    if (!opening_.isEmpty() && sumatra_ && sumatra_->isSource(opening_))
+    if (!w)
         return;
     if (!opening_.isEmpty() &&
         caption(w).contains(QFileInfo(opening_).completeBaseName(), Qt::CaseInsensitive)) {
@@ -1163,22 +1285,13 @@ void Sidebar::foreground(HWND w) {
         return;
     }
     if (host_ && (w == host_ || GetAncestor(w, GA_ROOTOWNER) == host_)) {
-        show();
         follower_->align();
+        follower_->keepAbove();
         selectionTimer_.start();
         return;
     }
-    if (host_) {
-        DWORD pid = 0;
-        GetWindowThreadProcessId(w, &pid);
-        if (pid != GetCurrentProcessId()) {
-            selectionPopup_->hide();
-            if (!IsWindow(host_))
-                closeSource();
-            else
-                hide();
-        }
-    }
+    if (host_)
+        selectionPopup_->hide();
 }
 void Sidebar::closeSource() {
     ++selectionGeneration_;
@@ -2101,6 +2214,19 @@ void Sidebar::goTo() {
     auto n = current();
     if (!n)
         return;
+    if (!host_ && !n->token.isEmpty() && !documentId_.isEmpty() &&
+        QFileInfo(document_).suffix().compare("pdf", Qt::CaseInsensitive) == 0 &&
+        Store::fileIdentity(document_) == documentId_) {
+        if (opening_.isEmpty())
+            openFile(document_);
+        if (!host_) {
+            if (!opening_.isEmpty()) {
+                pendingPdfNote_ = n->id;
+                status("正在打开 PDF 并定位批注…");
+            }
+            return;
+        }
+    }
     if (n->token.isEmpty() || !host_ || !checkSource()) {
         status("创建时的位置 · " + n->location + "，可在原软件中重新选取并绑定");
         return;
@@ -2108,6 +2234,9 @@ void Sidebar::goTo() {
     voice::Selection s{n->document.toStdWString(), n->host.toStdWString(), n->location.toStdWString(),
                        n->quote.toStdWString(), n->token.toStdWString()};
     if (sumatra_ && sumatra_->owns(host_)) {
+        if (IsIconic(host_))
+            ShowWindow(host_, SW_RESTORE);
+        SetForegroundWindow(host_);
         status(sumatra_->reveal(host_, s) ? "已定位到 SumatraPDF 原文"
                                           : "这条 PDF 批注的版本或位置已变化");
         return;

@@ -351,7 +351,7 @@ struct SumatraReview::Data {
     QList<voice::Selection> notes;
 };
 QString SumatraReview::executable() {
-    QStringList candidates;
+    QStringList candidates{QSettings().value("sumatraExecutable").toString()};
     for (auto key :
          {"HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\SumatraPDF.exe",
           "HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\SumatraPDF.exe",

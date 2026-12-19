@@ -6,6 +6,12 @@ namespace {
 HWND receiver = nullptr;
 std::atomic<HWND> tracked{nullptr};
 std::atomic_bool locationPending{false};
+RECT frameOf(HWND window) {
+    RECT frame{};
+    if (FAILED(DwmGetWindowAttribute(window, DWMWA_EXTENDED_FRAME_BOUNDS, &frame, sizeof(frame))))
+        GetWindowRect(window, &frame);
+    return frame;
+}
 void CALLBACK onEvent(HWINEVENTHOOK, DWORD event, HWND w, LONG object, LONG child, DWORD, DWORD) {
     if (!w || !receiver)
         return;
@@ -21,8 +27,8 @@ Follower::Follower(HWND panel, std::function<void(HWND)> fg, std::function<void(
     : panel_(panel), foreground_(std::move(fg)), selection_(std::move(selection)) {
     receiver = panel;
     for (DWORD event : {DWORD(EVENT_SYSTEM_FOREGROUND), DWORD(EVENT_SYSTEM_MOVESIZEEND),
-                        DWORD(EVENT_OBJECT_LOCATIONCHANGE), DWORD(EVENT_SYSTEM_MINIMIZESTART),
-                        DWORD(EVENT_SYSTEM_MINIMIZEEND), DWORD(EVENT_OBJECT_TEXTSELECTIONCHANGED)}) {
+                        DWORD(EVENT_OBJECT_LOCATIONCHANGE), DWORD(EVENT_SYSTEM_MINIMIZEEND),
+                        DWORD(EVENT_OBJECT_TEXTSELECTIONCHANGED)}) {
         auto hook = SetWinEventHook(event, event, nullptr, onEvent, 0, 0,
                                     WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
         if (hook)
@@ -35,8 +41,27 @@ Follower::~Follower() {
         UnhookWinEvent(h);
 }
 void Follower::attach(HWND w) {
+    if (target_ != w)
+        offset_.reset();
     tracked = w;
     target_ = w;
+    align();
+}
+void Follower::keepAbove() {
+    if (!suspended_ && IsWindowVisible(panel_))
+        SetWindowPos(panel_, HWND_TOPMOST, 0, 0, 0, 0,
+                     SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER);
+}
+void Follower::rememberPosition() {
+    if (!target_ || !IsWindow(target_) || IsIconic(target_))
+        return;
+    RECT panel{};
+    GetWindowRect(panel_, &panel);
+    const auto host = frameOf(target_);
+    offset_ = QPoint(panel.left - host.left, panel.top - host.top);
+}
+void Follower::resetPosition() {
+    offset_.reset();
     align();
 }
 void Follower::fold() {
@@ -59,49 +84,46 @@ void Follower::dispatch(UINT event, HWND w) {
             selection_();
         return;
     }
-    if (event == EVENT_SYSTEM_MINIMIZESTART && w == target_) {
-        ShowWindow(panel_, SW_HIDE);
-        return;
-    }
-    if (w == target_ || event == EVENT_OBJECT_LOCATIONCHANGE)
+    if (w == target_ && !IsIconic(target_))
         align();
 }
 void Follower::align(bool expand) {
-    if (target_ && (!IsWindow(target_) || IsIconic(target_)))
-        return;
     if (expand)
         layout_ = Layout::Sidebar;
     RECT panel{};
     GetWindowRect(panel_, &panel);
-    RECT host = panel;
-    if (target_ &&
-        FAILED(DwmGetWindowAttribute(target_, DWMWA_EXTENDED_FRAME_BOUNDS, &host, sizeof(host))))
-        GetWindowRect(target_, &host);
+    const bool attached = target_ && IsWindow(target_) && !IsIconic(target_);
+    const auto host = attached ? frameOf(target_) : panel;
     MONITORINFO screen{sizeof(screen)};
-    auto anchor = target_ ? target_ : panel_;
+    auto anchor = attached ? target_ : panel_;
     GetMonitorInfoW(MonitorFromWindow(anchor, MONITOR_DEFAULTTONEAREST), &screen);
     const auto dpi = GetDpiForWindow(anchor);
     auto scale = [dpi](int v) { return MulDiv(v, dpi ? dpi : 96, 96); };
     const int gap = scale(6), width = scale(366);
-    const auto bounds = screen.rcWork;
+    auto bounds = screen.rcWork;
     bool right = host.right + gap + width <= bounds.right, left = host.left - gap - width >= bounds.left;
     bool compact =
-        layout_ == Layout::Toolbar || (layout_ == Layout::Automatic && target_ && !right && !left);
+        layout_ == Layout::Toolbar || (layout_ == Layout::Automatic && attached && !right && !left);
     int actualWidth = compact ? scale(286) : width;
-    int x = !target_ ? panel.left
-                     : (compact ? host.right - actualWidth - gap
-                                : (right ? host.right + gap
-                                         : (left ? host.left - gap - width : host.right - actualWidth)));
+    int x = !attached
+                ? panel.left
+                : (compact ? host.right - actualWidth - gap
+                           : (right ? host.right + gap
+                                    : (left ? host.left - gap - width : host.right - actualWidth)));
+    int y = host.top + (compact && attached ? gap : 0);
+    if (offset_ && attached) {
+        x = host.left + offset_->x();
+        y = host.top + offset_->y();
+        POINT point{x + actualWidth / 2, y + scale(32)};
+        GetMonitorInfoW(MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST), &screen);
+        bounds = screen.rcWork;
+    }
+    int height = compact ? scale(72)
+                         : (attached ? std::clamp<int>(host.bottom - host.top, scale(380), scale(760))
+                                     : scale(688));
+    height = std::min<int>(height, bounds.bottom - bounds.top);
     x = std::clamp(x, int(bounds.left), std::max(int(bounds.left), int(bounds.right) - actualWidth));
-    int y =
-        std::clamp<int>(host.top, bounds.top, std::max<LONG>(bounds.top, bounds.bottom - scale(120)));
-    if (compact && target_)
-        y = std::min<int>(y + gap, bounds.bottom - scale(72));
-    int height =
-        compact
-            ? scale(72)
-            : std::min<int>({scale(760), int(bounds.bottom - y),
-                             target_ ? std::max<int>(scale(380), host.bottom - host.top) : scale(688)});
+    y = std::clamp(y, int(bounds.top), int(bounds.bottom) - height);
     if (compact_)
         compact_(compact);
     if (panel.left != x || panel.top != y || panel.right - panel.left != actualWidth ||

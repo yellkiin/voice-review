@@ -86,7 +86,7 @@ void cancelDuringExport(ServiceJobs& jobs, const QString& directory, Note clip) 
             jobs.cancel();
         }
     });
-    jobs.exportNotes(notes, parent.filePath("cancelled"), "both", true,
+    jobs.exportNotes(notes, parent.filePath("cancelled"), "both", ReportAudio::SeparateWav,
                      [&](bool ok, const QString& msg) {
                          success = ok;
                          result = msg;
@@ -185,11 +185,12 @@ int main(int argc, char** argv) {
         QObject::connect(&timeout, &QTimer::timeout, &loop, [&] { jobs.cancel(); });
         bool ok = false;
         QString message;
-        jobs.exportNotes(db.items(doc), target, "both", false, [&](bool success, const QString& result) {
-            ok = success;
-            message = result;
-            loop.quit();
-        });
+        jobs.exportNotes(db.items(doc), target, "both", ReportAudio::SharedWav,
+                         [&](bool success, const QString& result) {
+                             ok = success;
+                             message = result;
+                             loop.quit();
+                         });
         timeout.start(60000);
         loop.exec();
         check(ok, "Export failed: " + message);
@@ -244,7 +245,7 @@ int main(int argc, char** argv) {
         check(overlapping.size() == 2, "Independent ranges did not survive on the same recording");
         const auto crossingTarget = project.filePath("overlap");
         ok = false;
-        jobs.exportNotes(overlapping, crossingTarget, "both", false,
+        jobs.exportNotes(overlapping, crossingTarget, "both", ReportAudio::SharedWav,
                          [&](bool success, const QString& result) {
                              ok = success;
                              message = result;

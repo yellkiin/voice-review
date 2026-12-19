@@ -1,6 +1,10 @@
 #include "app/sidebar.hpp"
 #include <QApplication>
 #include <QComboBox>
+#include <QDialog>
+#include <QLabel>
+#include <QPlainTextEdit>
+#include <QScreen>
 #include <QContextMenuEvent>
 #include <QFile>
 #include <QLineEdit>
@@ -50,6 +54,54 @@ int main(int argc, char** argv) {
         auto* missing = panel.findChild<QPushButton*>("missingOnly");
         auto* editor = panel.findChild<QTextEdit*>();
         check(list && search && missing && editor, "missing search / filter controls");
+        if (app.arguments().contains("--revision")) {
+            list->setCurrentRow(1);
+            auto* raw = panel.findChild<QLabel*>("rawPreview");
+            check(raw, "missing raw preview");
+            auto open = [&](QWidget* target, const QString& expected) {
+                QTest::mouseDClick(target, Qt::LeftButton);
+                QApplication::processEvents();
+                auto* d = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+                check(d && d->objectName() == "revisionDialog" && d->width() > panel.width(),
+                      "double click did not open the large editor");
+                check((d->geometry().center() - panel.screen()->availableGeometry().center())
+                              .manhattanLength() < 50,
+                      "editor did not open in the center of the work area");
+                auto* text = d->findChild<QPlainTextEdit*>("revisionDraft");
+                check(text && text->toPlainText() == expected, "wrong draft in editor");
+                return text;
+            };
+            auto* draft = open(raw, "MATLAB 验证");
+            auto* compare = draft->window()->findChild<QPushButton*>("compareText");
+            auto* reference = draft->window()->findChild<QPlainTextEdit*>("revisionReference");
+            compare->click();
+            check(reference->isReadOnly() && reference->isVisible() &&
+                      reference->toPlainText() == "重写这个循环",
+                  "current correction not available for comparison");
+            const auto updated = QStringLiteral("这里需要修改。\n下一段带上下标 α₁。");
+            draft->setPlainText(updated);
+            check(db.items(file).at(1).correction == "重写这个循环", "draft saved before Ctrl+S");
+            QTest::keyClick(draft, Qt::Key_S, Qt::ControlModifier);
+            check(db.items(file).at(1).correction == updated && editor->toPlainText() == updated &&
+                      db.items(file).at(1).raw == "MATLAB 验证" &&
+                      db.transcriptHistory(first).size() == 1,
+                  "Ctrl+S changed the transcript or did not save the revision");
+            QTest::keyClick(draft, Qt::Key_Escape);
+            QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+            draft = open(editor->viewport(), updated);
+            draft->insertPlainText("再改：");
+            draft->window()->findChild<QPushButton*>("saveRevision")->click();
+            QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+            check(db.items(file).at(1).correction == "再改：" + updated &&
+                      !QApplication::activeModalWidget(),
+                  "revision button did not save and close");
+            draft = open(raw, "MATLAB 验证");
+            QTest::keyClick(draft, Qt::Key_Escape);
+            check(db.items(file).at(1).correction == "再改：" + updated, "cancel overwrote revision");
+            std::puts("PASS double-click raw and correction, Ctrl+S, continued edit, cancel, immutable "
+                      "original");
+            return 0;
+        }
         if (app.arguments().contains("--note-actions")) {
             auto choose = [&](int row) {
                 list->setCurrentRow(row, QItemSelectionModel::ClearAndSelect);

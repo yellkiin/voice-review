@@ -116,6 +116,36 @@ void openai(const QString& root) {
               db.transcriptHistory(second).size() == 2 &&
               db.transcriptHistory(second).front().contains("openai"),
           "OpenAI results or human revision misplaced");
+    auto choose = [&](const QString& previous, const QString& engine, bool accept) {
+        bool matched = false;
+        QTimer::singleShot(0, [&] {
+            auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+            auto* provider = dialog->findChild<QComboBox*>("transcriptionProvider");
+            auto* model = dialog->findChild<QComboBox*>("transcriptionModel");
+            matched = provider && model && provider->currentData() == previous &&
+                      (previous != "local" || model->currentData() == "small");
+            if (!matched) {
+                dialog->reject();
+                return;
+            }
+            provider->setCurrentIndex(provider->findData(engine));
+            model->setCurrentIndex(model->findData(engine == "local" ? "small" : "base"));
+            if (accept)
+                dialog->accept();
+            else
+                dialog->reject();
+        });
+        panel.findChild<QPushButton*>("transcribeSelected")->click();
+        check(matched, "transcription did not remember the last confirmed engine and local model");
+        waitUntil([&] { return all->text() == "全部转写"; });
+    };
+    choose("openai", "local", true);
+    choose("local", "deepseek", false);
+    check(QSettings().value("provider") == "local" && QSettings().value("model") == "small",
+          "cancelling an engine change replaced a saved preference");
+    choose("local", "openai", true);
+    check(QSettings().value("provider") == "openai" && QSettings().value("model") == "small",
+          "changing cloud provider lost the remembered local model");
 }
 void run(const QString& root) {
     QSettings::setDefaultFormat(QSettings::IniFormat);

@@ -1,5 +1,6 @@
 #include "app/sidebar.hpp"
 #include "app/export_dialog.hpp"
+#include "app/revision_dialog.hpp"
 #include "audio/stream.hpp"
 #include "store.hpp"
 #include <QApplication>
@@ -31,9 +32,11 @@ int main(int argc, char** argv) {
     QApplication app(argc, argv);
     const auto page = app.arguments().value(2, "sidebar");
     if (app.arguments().size() < 2 || app.arguments().size() > 3 ||
-        !QStringList{"sidebar", "settings", "guide", "empty", "export", "dark"}.contains(page)) {
-        std::fprintf(stderr,
-                     "Usage: sidebar_preview <output.png> [sidebar|settings|guide|empty|export|dark]\n");
+        !QStringList{"sidebar", "settings", "guide", "empty", "export", "dark", "revision"}.contains(
+            page)) {
+        std::fprintf(
+            stderr,
+            "Usage: sidebar_preview <output.png> [sidebar|settings|guide|empty|export|dark|revision]\n");
         return 2;
     }
     PreviewWindows windows;
@@ -88,7 +91,16 @@ int main(int argc, char** argv) {
         sidebar.setAttribute(Qt::WA_DontShowOnScreen, true);
         sidebar.show();
         QWidget* subject = &sidebar;
-        if (page == "export") {
+        if (page == "revision") {
+            auto note = notes.last();
+            note.raw = "这个图的横轴是采样时间，单位没有标出来。建议把秒写上。\n"
+                       "再看一下图注，讲清楚采样间隔，读图就更容易了。";
+            note.correction = "请在图 2 的横轴标注“采样时间（秒）”。\n\n"
+                              "图注里请补充采样间隔，并说明各组实验是否使用了相同的采样频率。";
+            subject = new RevisionDialog(note, false, false, {}, [](const QString&) {}, &sidebar);
+            subject->show();
+            subject->findChild<QPushButton*>("compareText")->click();
+        } else if (page == "export") {
             subject = new ExportDialog(notes, {}, std::nullopt, "D:/Reports", &sidebar);
             subject->findChild<QLineEdit*>("exportDirectory")->setText(QStringLiteral("D:\\审阅报告"));
             subject->show();

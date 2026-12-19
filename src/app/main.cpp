@@ -1,5 +1,6 @@
 #include "sidebar.hpp"
 #include "note_style.hpp"
+#include "local_links.hpp"
 #include <QApplication>
 #include <QStandardPaths>
 #include <QDir>
@@ -13,6 +14,18 @@ int main(int argc, char** argv) {
     app.setQuitOnLastWindowClosed(false);
     app.setOrganizationName("VoiceReview");
     app.setApplicationName("VoiceReview");
+    app.setWindowIcon(QIcon(reviewMark(32)));
+    const auto args = app.arguments();
+    if (args.value(1) == "--play-link") {
+        if (args.size() != 3)
+            return 2;
+        try {
+            return LocalLinks::play(args.at(2));
+        } catch (const std::exception& e) {
+            QMessageBox::warning(nullptr, "本机回听", QString::fromUtf8(e.what()));
+            return 1;
+        }
+    }
     QCommandLineParser parser;
     parser.addHelpOption();
     parser.addOption({"project", "Review data directory", "directory"});
@@ -35,7 +48,13 @@ int main(int argc, char** argv) {
             QMessageBox::information(nullptr, "语音批注", "这个批注库已经打开。");
         return 3;
     }
-    app.setWindowIcon(QIcon(reviewMark(32)));
+    if (!parser.isSet("smoke") && QSettings().contains("reportPlayer")) {
+        try {
+            LocalLinks::registerPlayer(true);
+        } catch (const std::exception& e) {
+            qWarning("%s", e.what());
+        }
+    }
     try {
         Sidebar win(project);
         win.show();

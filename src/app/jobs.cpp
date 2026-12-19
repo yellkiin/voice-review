@@ -1,5 +1,6 @@
 #include "jobs.hpp"
 #include "export_audio.hpp"
+#include "local_links.hpp"
 #include <windows.h>
 #include "audio/audio.hpp"
 #include <QApplication>
@@ -168,15 +169,20 @@ void ServiceJobs::transcribe(Note n, QString provider, QString model, QStringLis
         },
         done);
 }
-void ServiceJobs::exportNotes(QList<Note> notes, QString target, QString format, bool clipFiles,
+void ServiceJobs::exportNotes(QList<Note> notes, QString target, QString format, ReportAudio audio,
                               Done done) {
     auto root = root_;
     run(
         "Export",
         [=](const QString& dir, std::stop_token cancel) {
             QJsonArray items;
+            LocalLinks links(root);
+            const bool local = audio == ReportAudio::LocalLinks;
+            const bool clipFiles = audio == ReportAudio::SeparateWav;
             const ExportAudio coverage(notes);
             for (const auto& n : notes) {
+                if (cancel.stop_requested())
+                    throw std::runtime_error("任务已取消");
                 QJsonObject entry{{"id", n.id},
                                   {"recording_id", n.recording},
                                   {"keep_clip_file", clipFiles},
@@ -193,6 +199,13 @@ void ServiceJobs::exportNotes(QList<Note> notes, QString target, QString format,
                                   {"state", n.interrupted ? QStringLiteral("录音中断") : n.anchorState}};
                 if (n.interrupted && n.end == n.start) {
                     entry["audio_unavailable"] = true;
+                } else if (local) {
+                    const auto link = links.player(n, cancel);
+                    if (!link.isEmpty()) {
+                        entry["local_link"] = link;
+                        entry["audio_directory"] =
+                            QDir::toNativeSeparators(root + "/audio/" + n.recording);
+                    }
                 } else if (clipFiles || !coverage.covered(n)) {
                     auto volumes = makeVolumes(n, root, dir, ExportAudio::volumeSamples, cancel);
                     if (volumes.size() == 1)
@@ -202,7 +215,8 @@ void ServiceJobs::exportNotes(QList<Note> notes, QString target, QString format,
                 }
                 items.append(entry);
             }
-            return QJsonObject{{"items", items}, {"directory", target}, {"format", format}};
+            return QJsonObject{
+                {"items", items}, {"directory", target}, {"format", format}, {"local_links", local}};
         },
         done);
 }

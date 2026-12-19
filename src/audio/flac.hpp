@@ -169,8 +169,7 @@ inline Bytes encode(const Id& id, std::int64_t first, std::span<const std::int16
               static_cast<unsigned>(offset / blockSize));
     return out;
 }
-inline std::vector<std::int16_t> decode(std::span<const std::uint8_t> bytes, const Id& id,
-                                        std::int64_t first) {
+inline size_t headerSamples(std::span<const std::uint8_t> bytes, const Id& id, std::int64_t first) {
     check(bytes.size() >= 76 && get(bytes, 0, 8) == 0x664c614300000022ULL);
     check(get(bytes, 8, 4) == (blockSize * 65536u + blockSize));
     std::uint64_t format = get(bytes, 18, 8);
@@ -181,6 +180,11 @@ inline std::vector<std::int16_t> decode(std::span<const std::uint8_t> bytes, con
           std::equal(id.begin(), id.end(), bytes.begin() + 50));
     check(get(bytes, 66, 8) == static_cast<std::uint64_t>(first) &&
           get(bytes, 74, 2) == crc<std::uint16_t, 0x8005>(bytes.first(74)));
+    return total;
+}
+inline std::vector<std::int16_t> decode(std::span<const std::uint8_t> bytes, const Id& id,
+                                        std::int64_t first) {
+    const auto total = headerSamples(bytes, id, first);
     std::vector<std::int16_t> pcm;
     pcm.reserve(total);
     size_t pos = 76;

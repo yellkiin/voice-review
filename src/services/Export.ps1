@@ -48,7 +48,7 @@ function Get-AudioLinks($Volumes,[long]$First,[long]$Last,[string]$Label) {
     }
 }
 
-function Get-ReportLines($Items, [string]$Stage) {
+function Get-ReportLines($Items, [string]$Stage, [bool]$LocalLinks=$false) {
     New-ReportLine Title '语音批注报告'
     $index = 0
     $sessions = @{}
@@ -67,16 +67,16 @@ function Get-ReportLines($Items, [string]$Stage) {
                 $last -lt $first -or ($textOnly -ne ($last -eq $first))) { throw '录音区间无效。' }
             $session=$null
             $recording=[string]$entry.recording_id
-            if (!$textOnly -and $kind -eq 'clip' -and $recording -and $sessions.ContainsKey($recording)) {
+            if (!$LocalLinks -and !$textOnly -and $kind -eq 'clip' -and $recording -and $sessions.ContainsKey($recording)) {
                 foreach ($candidate in $sessions[$recording]) {
                     if ($first -ge $candidate.First -and $last -le $candidate.Last) { $session=$candidate; break }
                 }
             }
             $own=@()
-            if (!$textOnly -and (!$session -or $null -eq $entry.keep_clip_file -or $entry.keep_clip_file)) {
+            if (!$LocalLinks -and !$textOnly -and (!$session -or $null -eq $entry.keep_clip_file -or $entry.keep_clip_file)) {
                 $own=@(Copy-ReportAudio $entry $first $last $Stage $index)
             }
-            if (!$textOnly -and $recording -and $kind -eq 'full') {
+            if (!$LocalLinks -and !$textOnly -and $recording -and $kind -eq 'full') {
                 if (!$sessions.ContainsKey($recording)) { $sessions[$recording]=[Collections.Generic.List[object]]::new() }
                 $sessions[$recording].Add([pscustomobject]@{First=$first;Last=$last;Volumes=$own})
             }
@@ -97,6 +97,14 @@ function Get-ReportLines($Items, [string]$Stage) {
             if ($null -eq $entry.correction) { New-ReportLine Normal '尚未修订' }
             elseif ($entry.correction -eq '') { New-ReportLine Normal '（修订稿为空）' }
             else { New-ReportLine Normal ([string]$entry.correction) }
+            if ($LocalLinks -and !$textOnly) {
+                if ($entry.local_link) {
+                    New-ReportLine Link '在本机回听这条录音' ([string]$entry.local_link)
+                    New-ReportLine Normal ('原声目录　' + $entry.audio_directory)
+                } else {
+                    New-ReportLine Normal '本机原声缺失或不完整，保留文字与录音区间。'
+                }
+            }
             if ($session) { Get-AudioLinks $session.Volumes $first $last '全局录音' }
             if ($own.Count) {
                 $label=if($kind -eq 'full'){'全局录音'}else{'批注片段'}
@@ -182,8 +190,10 @@ function Export-Review($Options) {
     $parent = [IO.Path]::GetDirectoryName($dest)
     $stage = Join-Path $parent ('.review.partial-' + [Guid]::NewGuid().ToString('N'))
     try {
-        [void][IO.Directory]::CreateDirectory((Join-Path $stage 'audio'))
-        $lines = @(Get-ReportLines $Options.items $stage)
+        $links=$Options.local_links -eq $true
+        [void][IO.Directory]::CreateDirectory($stage)
+        if (!$links) { [void][IO.Directory]::CreateDirectory((Join-Path $stage 'audio')) }
+        $lines = @(Get-ReportLines $Options.items $stage $links)
         if ($Options.format -in 'md','both') {
             [IO.File]::WriteAllText((Join-Path $stage 'review.md'),(ConvertTo-ReportMarkdown $lines),[Text.UTF8Encoding]::new($false))
         }

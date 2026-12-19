@@ -21,6 +21,7 @@ struct SettingsActions {
 
 class SettingsDialog final : public QDialog {
   public:
+    static QComboBox* localModels(QSettings& preferences);
     SettingsDialog(QSettings& preferences, SettingsActions actions, unsigned shortcutMods,
                    unsigned shortcutKey, QWidget* parent = nullptr);
     void report(const QString& message);

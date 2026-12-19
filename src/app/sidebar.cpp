@@ -1,5 +1,7 @@
 #include "sidebar.hpp"
 #include "export_dialog.hpp"
+#include "revision_dialog.hpp"
+#include "local_links.hpp"
 #include "playback.hpp"
 #include "note_style.hpp"
 #include <QLineEdit>
@@ -22,6 +24,7 @@
 #include <QDir>
 #include <QFileDialog>
 #include <QFileInfo>
+#include <QFrame>
 #include <QHBoxLayout>
 #include <QInputDialog>
 #include <QDialog>
@@ -318,6 +321,22 @@ void Sidebar::restoreSidebar() {
 }
 bool Sidebar::eventFilter(QObject* sender, QEvent* event) {
     const auto type = event->type();
+    if (type == QEvent::MouseButtonDblClick &&
+        static_cast<QMouseEvent*>(event)->button() == Qt::LeftButton) {
+        auto* target = qobject_cast<QWidget*>(sender);
+        if (target && target->window() == this) {
+            if (target == raw_ || target->objectName() == "rawTitle" ||
+                target->objectName() == "rawCard") {
+                openRevision(true);
+                return true;
+            }
+            if (target == correction_->viewport() || target == correction_ ||
+                target->objectName() == "correctionTitle" || target->objectName() == "correctionCard") {
+                openRevision(false);
+                return true;
+            }
+        }
+    }
     if (type == QEvent::ContextMenu && sender == list_->viewport()) {
         auto* context = static_cast<QContextMenuEvent*>(event);
         const bool keyboard = context->reason() == QContextMenuEvent::Keyboard;
@@ -658,32 +677,49 @@ void Sidebar::buildUi() {
     auto* options =
         menu_->addAction("全文档转写选项…", this, [this] { guard([this] { transcribe(true, true); }); });
     connect(locateButton_, &QPushButton::clicked, this, run(&Sidebar::goTo));
-    bounds->addWidget(groupHeading("原始转写"));
-    auto* area = new QScrollArea;
-    area->setObjectName("transcriptPane");
-    area->setWidgetResizable(true);
-    area->setMaximumHeight(85);
-    area->setMinimumHeight(28);
+    auto preview = [&](bool original, QWidget* body) {
+        auto* card = new QFrame;
+        card->setObjectName(original ? "rawCard" : "correctionCard");
+        auto* column = new QVBoxLayout(card);
+        column->setContentsMargins(9, 4, 8, 5);
+        column->setSpacing(2);
+        auto* header = new QHBoxLayout;
+        auto* title = new QLabel(original ? "原始转写" : "人工修订");
+        title->setObjectName(original ? "rawTitle" : "correctionTitle");
+        header->addWidget(title);
+        header->addStretch();
+        if (!original) {
+            saveHint_ = new QLabel;
+            saveHint_->setObjectName("quietLabel");
+            header->addWidget(saveHint_);
+        }
+        auto* expand = button(original ? "从原稿修订" : "展开编辑", header);
+        expand->setObjectName(original ? "editRaw" : "editRevision");
+        expand->setCursor(Qt::PointingHandCursor);
+        connect(expand, &QPushButton::clicked, this, [this, original] { openRevision(original); });
+        column->addLayout(header);
+        column->addWidget(body, 1);
+        bounds->addWidget(card, 1);
+        return expand;
+    };
     raw_ = new QLabel;
+    raw_->setObjectName("rawPreview");
     labelText(raw_);
     raw_->setAlignment(Qt::AlignTop | Qt::AlignLeft);
-    raw_->setMargin(3);
+    raw_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Ignored);
+    raw_->setMinimumHeight(32);
+    raw_->setCursor(Qt::PointingHandCursor);
     raw_->setTextInteractionFlags(Qt::TextSelectableByMouse);
-    area->setWidget(raw_);
-    bounds->addWidget(area, 1);
-    auto* revisionHeader = new QHBoxLayout;
-    revisionHeader->addWidget(groupHeading("人工修订"));
-    revisionHeader->addStretch();
-    saveHint_ = new QLabel("自动保存到本机");
-    saveHint_->setObjectName("quietLabel");
-    revisionHeader->addWidget(saveHint_);
-    bounds->addLayout(revisionHeader);
+    editRaw_ = preview(true, raw_);
     correction_ = new QTextEdit;
+    correction_->setObjectName("correctionPreview");
     correction_->setAcceptRichText(false);
     correction_->setAccessibleName("人工修订");
-    correction_->setPlaceholderText("写下修订意见，或从原稿开始…");
-    correction_->setMinimumHeight(48);
-    bounds->addWidget(correction_, 1);
+    correction_->setPlaceholderText("双击展开，写下修订意见…");
+    correction_->setMinimumHeight(32);
+    correction_->document()->setDocumentMargin(0);
+    correction_->setFocusPolicy(Qt::TabFocus);
+    editRevision_ = preview(false, correction_);
     connect(correction_, &QTextEdit::textChanged, this, [this] {
         if (editingView_ || selected_.isEmpty() || trash_)
             return;
@@ -692,6 +728,7 @@ void Sidebar::buildUi() {
             text = QStringLiteral("");
         auto& note = notes_[selected_];
         note.correction = text;
+        correction_->setToolTip(Qt::convertFromPlainText(text.left(800)));
         updateRow(displayedNotes_.value(selected_), note);
         try {
             db_.correct(selected_, text);
@@ -743,12 +780,6 @@ void Sidebar::buildUi() {
         correction_->setTextCursor(cursor);
         correction_->setFocus();
     });
-    auto* copy = button("复制原稿", revisionHeader);
-    copy->setObjectName("copyDraft");
-    copy->setToolTip("用原始转写替换修订稿，可在修订框按 Ctrl+Z 撤销");
-    connect(copy, &QPushButton::clicked, copyTranscript_, &QAction::trigger);
-    connect(copyTranscript_, &QAction::changed, copy,
-            [copy, this] { copy->setEnabled(copyTranscript_->isEnabled()); });
     auto* history = noteMenu_->addAction("查看历次转写", this, [this] {
         if (auto n = current()) {
             auto history = db_.transcriptHistory(n->id);
@@ -969,7 +1000,7 @@ void Sidebar::applyTheme() {
     setStyleSheet(QString(R"(
         QWidget { font-family:'Microsoft YaHei UI';font-size:13px;color:%1 }
         QLabel#heading { font-size:18px;font-weight:700 }
-        QLabel#sectionTitle { font-weight:600 }
+        QLabel#sectionTitle, QLabel#rawTitle, QLabel#correctionTitle { font-weight:600 }
         QLabel#quietLabel { color:%2;font-size:11px }
         QLabel#muted, QLabel#status, QLabel#emptyList { color:%2;font-size:12px }
         QLabel#time { font-family:Consolas;font-size:15px;font-weight:600;color:%6 }
@@ -982,15 +1013,15 @@ void Sidebar::applyTheme() {
         QToolButton::menu-indicator { image:none;width:0px }
         QPushButton#openSettings,QPushButton#openGuide,QPushButton#foldToolbar,
         QPushButton#findNote,QPushButton#missingOnly,QPushButton#trashToggle,QPushButton#restoreSelected,
-        QPushButton#copyDraft,QPushButton#transcribeAll,QPushButton#resumeDocument {
+        QPushButton#editRaw,QPushButton#editRevision,QPushButton#transcribeAll,QPushButton#resumeDocument {
             padding:3px 5px;color:%2;background:transparent;border:1px solid transparent;font-size:12px
         }
-        QPushButton#copyDraft, QPushButton#transcribeAll, QPushButton#resumeDocument,
+        QPushButton#editRaw, QPushButton#editRevision, QPushButton#transcribeAll, QPushButton#resumeDocument,
         QPushButton#restoreSelected { color:%6;font-weight:600 }
         QPushButton#openSettings:hover,QPushButton#openGuide:hover,QPushButton#foldToolbar:hover,
         QPushButton#findNote:hover,QPushButton#missingOnly:hover,QPushButton#trashToggle:hover,
         QPushButton#restoreSelected:hover,
-        QPushButton#copyDraft:hover,QPushButton#transcribeAll:hover,QPushButton#resumeDocument:hover,
+        QPushButton#editRaw:hover,QPushButton#editRevision:hover,QPushButton#transcribeAll:hover,QPushButton#resumeDocument:hover,
         QPushButton#findNote:checked,QPushButton#missingOnly:checked { background:%5;color:%6 }
         QPushButton[windowClose=true] {font:20px 'Segoe UI';border:0;background:transparent;padding:0;color:%2}
         QPushButton[windowClose=true]:hover { background:#B33442;color:white }
@@ -1010,9 +1041,12 @@ void Sidebar::applyTheme() {
         }
         QPushButton:disabled, QPushButton#primary:disabled, QPushButton#compactClip:disabled,
         QPushButton#exportNotes:disabled { color:%2;background:%7;border:1px solid %4 }
-        QPushButton#transcribeAll:disabled,QPushButton#copyDraft:disabled { color:%2;font-weight:400 }
+        QPushButton#transcribeAll:disabled,QPushButton#editRaw:disabled { color:%2;font-weight:400 }
         QListWidget,QTextEdit,QScrollArea { background:%3;border:1px solid %4;border-radius:8px;padding:4px }
-        QScrollArea#transcriptPane QLabel { background:%3 }
+        QFrame#rawCard, QFrame#correctionCard {background:%3;border:1px solid %4;border-radius:8px}
+        QFrame#rawCard:hover, QFrame#correctionCard:hover {border-color:%6}
+        QTextEdit#correctionPreview {background:%3;border:0;padding:0}
+        QLabel#rawPreview {color:%2}
         QScrollArea#sidebarScroll { background:transparent;border:0;padding:0 }
         QMenu#moreMenu, QMenu#noteMenu { background:%3; border:1px solid %4; padding:4px }
         QMenu::item { padding:6px 18px 6px 12px; border-radius:5px }
@@ -1713,6 +1747,32 @@ void Sidebar::loadDocumentGroups() {
     if (selected >= 0)
         docs_->setCurrentIndex(selected);
 }
+void Sidebar::openRevision(bool fromOriginal) {
+    auto note = current();
+    if (!note || (fromOriginal && note->raw.isEmpty()))
+        return;
+    if (revision_) {
+        revision_->raise();
+        revision_->activateWindow();
+        return;
+    }
+    stopPlayback();
+    auto save = [this, id = note->id](const QString& text) {
+        const auto value = text.isNull() ? QStringLiteral("") : text;
+        db_.correct(id, value);
+        unsaved_.remove(id);
+        auto it = notes_.find(id);
+        if (it != notes_.end()) {
+            it->correction = value;
+            updateRow(displayedNotes_.value(id), *it);
+        }
+        display();
+    };
+    revision_ = new RevisionDialog(*note, fromOriginal, trash_, db_.audioDir(note->recording),
+                                   std::move(save), this);
+    revision_->setAttribute(Qt::WA_DeleteOnClose);
+    revision_->open();
+}
 void Sidebar::updateSaveState() {
     retryDrafts_->setVisible(!unsaved_.isEmpty());
     if (!unsaved_.isEmpty())
@@ -1720,7 +1780,7 @@ void Sidebar::updateSaveState() {
     if (unsaved_.contains(selected_))
         saveHint_->setText("尚未保存");
     else
-        saveHint_->setText(notes_.value(selected_).correction.isNull() ? "输入即保存" : "已保存到本机");
+        saveHint_->setText(notes_.value(selected_).correction.isNull() ? "" : "已保存");
 }
 bool Sidebar::retryDrafts() {
     for (auto it = unsaved_.begin(); it != unsaved_.end();) {
@@ -1919,9 +1979,18 @@ void Sidebar::display() {
             quote = "已保留中断前的录音";
     }
     quote_->setText(quote);
-    raw_->setText(n && !n->raw.isNull() ? (n->raw.isEmpty() ? QString("未识别到语音") : n->raw)
-                                        : "尚未转写");
+    const auto original = n ? n->raw : QString();
+    raw_->setText(original.isNull() ? "尚未转写" : original.isEmpty() ? "未识别到语音" : original);
+    auto hint = [](const QString& text) {
+        return Qt::convertFromPlainText(text.size() > 800 ? text.left(800) + "…\n双击查看全文" : text);
+    };
+    raw_->setToolTip(hint(original));
+    editRaw_->setVisible(!original.isEmpty());
+    editRaw_->setText(trash_ ? "查看全文" : "从原稿修订");
+    editRevision_->setText(trash_ ? "查看全文" : "展开编辑");
+    editRevision_->setEnabled(n.has_value());
     const auto revision = n ? n->correction : QString();
+    correction_->setToolTip(hint(revision));
     if (selected_ != id || correction_->toPlainText() != revision) {
         correction_->setPlainText(revision);
     }
@@ -2543,7 +2612,9 @@ void Sidebar::transcribe(bool wholeDocument, bool chooseOptions) {
     if (ids.isEmpty())
         return;
     const auto file = QFileInfo(document_).fileName();
+    settings_.sync();
     auto provider = settings_.value("provider", "local").toString();
+    auto localModel = settings_.value("model", "base").toString();
     const auto keywords = settings_.value("openaiKeywords").toStringList();
     if (!wholeDocument || chooseOptions || provider != "local") {
         QDialog dialog(this);
@@ -2563,6 +2634,12 @@ void Sidebar::transcribe(bool wholeDocument, bool chooseOptions) {
         engine->addItem("DeepSeek 云端", "deepseek");
         engine->setCurrentIndex(std::max(0, engine->findData(provider)));
         layout->addWidget(engine);
+        auto* localLabel = new QLabel("本地模型");
+        auto* model = SettingsDialog::localModels(settings_);
+        model->setObjectName("transcriptionModel");
+        localLabel->setBuddy(model);
+        layout->addWidget(localLabel);
+        layout->addWidget(model);
         auto* cloud = new QLabel(&dialog);
         labelText(cloud);
         layout->addWidget(cloud);
@@ -2573,6 +2650,8 @@ void Sidebar::transcribe(bool wholeDocument, bool chooseOptions) {
         layout->addWidget(onlyMissing);
         auto describeUpload = [=, this] {
             const auto service = engine->currentData().toString();
+            model->setVisible(service == "local");
+            localLabel->setVisible(service == "local");
             cloud->setVisible(service != "local");
             if (service == "local")
                 return;
@@ -2596,6 +2675,9 @@ void Sidebar::transcribe(bool wholeDocument, bool chooseOptions) {
         connect(engine, &QComboBox::currentIndexChanged, &dialog, describeUpload);
         connect(onlyMissing, &QCheckBox::toggled, &dialog, describeUpload);
         describeUpload();
+        auto* remember = new QLabel("下次沿用本次选择");
+        remember->setObjectName("muted");
+        layout->addWidget(remember);
         auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
         auto* begin = buttons->button(QDialogButtonBox::Ok);
         begin->setText("开始转写");
@@ -2609,7 +2691,15 @@ void Sidebar::transcribe(bool wholeDocument, bool chooseOptions) {
             return;
         if (onlyMissing->isChecked())
             ids = missing;
+        if (ids.isEmpty())
+            return;
         provider = engine->currentData().toString();
+        settings_.setValue("provider", provider);
+        if (provider == "local") {
+            localModel = model->currentData().toString();
+            settings_.setValue("model", localModel);
+        }
+        settings_.sync();
     }
     batch_.emplace();
     batch_->notes = ids;
@@ -2619,7 +2709,7 @@ void Sidebar::transcribe(bool wholeDocument, bool chooseOptions) {
         batch_->model = "gpt-transcribe";
         batch_->keywords = keywords;
     } else if (provider == "local") {
-        batch_->model = settings_.value("model", "base").toString();
+        batch_->model = localModel;
     }
     working_ = true;
     display();
@@ -2693,7 +2783,7 @@ void Sidebar::nextTranscription() {
     const auto details = batch.failures.join('\n');
     batch_.reset();
     working_ = false;
-    if (focusWidget() == correction_ && list_->property("filtered").toBool()) {
+    if ((revision_ || focusWidget() == correction_) && list_->property("filtered").toBool()) {
         // A completed transcript can remove the very row whose revision is being typed.
         // Retire the filter instead of redirecting the next keystroke to the next note.
         const auto note = notes_.constFind(selected_);
@@ -2741,23 +2831,30 @@ void Sidebar::exportNotes() {
         status("请先完成一条录音");
         return;
     }
+    settings_.sync();
     ExportDialog dialog(notes, selected, visible, settings_.value("exportFolder").toString(), this);
     if (dialog.exec() != QDialog::Accepted)
         return;
-    const auto folder = dialog.directory();
-    const auto dest = QDir(folder).filePath(
-        "语音批注-" + QDateTime::currentDateTime().toString("yyyyMMdd-HHmmss-zzz"));
+    const auto prefs = dialog.preferences();
+    if (!prefs.withAudio && std::any_of(dialog.notes().cbegin(), dialog.notes().cend(),
+                                        [](const Note& n) { return n.end > n.start; })) {
+        LocalLinks::registerPlayer(false);
+        LocalLinks::rememberLibrary(db_.root());
+    }
+    const auto dest =
+        QDir(prefs.directory)
+            .filePath("语音批注-" + QDateTime::currentDateTime().toString("yyyyMMdd-HHmmss-zzz"));
     working_ = true;
     display();
     status(QString("正在导出 %1 条批注…").arg(dialog.notes().size()));
-    jobs_.exportNotes(dialog.notes(), dest, dialog.format(), dialog.separateClips(),
-                      [this, dest, folder, open = dialog.openFolder()](bool ok, const QString& msg) {
+    jobs_.exportNotes(dialog.notes(), dest, prefs.format, prefs.audioMode(),
+                      [this, dest, prefs](bool ok, const QString& msg) {
                           working_ = false;
                           display();
                           status(ok ? "已导出到 " + QDir::toNativeSeparators(dest) : msg);
                           if (ok) {
-                              settings_.setValue("exportFolder", folder);
-                              if (open && !hiddenToTray_)
+                              prefs.save(settings_);
+                              if (prefs.openFolder && !hiddenToTray_)
                                   QDesktopServices::openUrl(QUrl::fromLocalFile(dest));
                           }
                       });
@@ -2807,6 +2904,10 @@ bool Sidebar::nativeEvent(const QByteArray& type, void* ptr, qintptr* result) {
     return QWidget::nativeEvent(type, ptr, result);
 }
 void Sidebar::closeEvent(QCloseEvent* e) {
+    if (revision_ && !revision_->close()) {
+        e->ignore();
+        return;
+    }
     try {
         finishRecording();
     } catch (const std::exception& ex) {

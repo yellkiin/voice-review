@@ -82,6 +82,13 @@ QKeySequence keySequence(unsigned mods, unsigned key) {
 }
 } // namespace
 
+QComboBox* SettingsDialog::localModels(QSettings& preferences) {
+    return choices(preferences, "model",
+                   {{"Base · 轻量", "base"},
+                    {"Small · 标准", "small"},
+                    {"Turbo · 精细识别", "large-v3-turbo-q5_0"}});
+}
+
 SettingsDialog::SettingsDialog(QSettings& preferences, SettingsActions actions, unsigned shortcutMods,
                                unsigned shortcutKey, QWidget* parent)
     : QDialog(parent), preferences_(preferences), actions_(std::move(actions)) {
@@ -125,12 +132,9 @@ SettingsDialog::SettingsDialog(QSettings& preferences, SettingsActions actions, 
                          {"OpenAI · GPT-Transcribe", "openai"},
                          {"DeepSeek 云端", "deepseek"}});
     field(speech, "默认识别引擎", provider_);
-    hint(speech, "转写前可以为本次选中的录音更换引擎。");
+    hint(speech, "开始转写后，所选引擎和本地模型会成为下次的默认值。");
     speech->addSpacing(5);
-    model_ = choices(preferences_, "model",
-                     {{"Base · 轻量", "base"},
-                      {"Small · 标准", "small"},
-                      {"Turbo · 精细识别", "large-v3-turbo-q5_0"}});
+    model_ = localModels(preferences_);
     auto* install = action("installModel", "安装所选模型");
     field(speech, "离线模型", model_)->addWidget(install);
     auto* modelHint = hint(speech, {});

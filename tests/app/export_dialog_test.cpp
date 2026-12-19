@@ -1,4 +1,6 @@
 #include "app/sidebar.hpp"
+#include "app/local_links.hpp"
+#include "audio/audio.hpp"
 #include "audio/stream.hpp"
 #include <QApplication>
 #include <QCheckBox>
@@ -11,6 +13,7 @@
 #include <QLineEdit>
 #include <QListWidget>
 #include <QProcess>
+#include <QRegularExpression>
 #include <QPushButton>
 #include <QTemporaryDir>
 #include <QThread>
@@ -29,11 +32,14 @@ QByteArray contents(const QString& path) {
     check(file.open(QIODevice::ReadOnly), "missing export output");
     return file.readAll();
 }
-QString wordText(const QString& report) {
+QByteArray wordPart(const QString& report, const QString& part) {
     QProcess tar;
-    tar.start("tar.exe", {"-xOf", report, "word/document.xml"});
-    check(tar.waitForFinished(10000) && tar.exitCode() == 0, "missing DOCX main part");
-    QXmlStreamReader xml(tar.readAllStandardOutput());
+    tar.start("tar.exe", {"-xOf", report, part});
+    check(tar.waitForFinished(10000) && tar.exitCode() == 0, "missing DOCX part");
+    return tar.readAllStandardOutput();
+}
+QString wordText(const QString& report) {
+    QXmlStreamReader xml(wordPart(report, "word/document.xml"));
     QString text;
     while (!xml.atEnd()) {
         xml.readNext();
@@ -42,6 +48,116 @@ QString wordText(const QString& report) {
     }
     check(!xml.hasError(), "invalid Word XML");
     return text;
+}
+void combinations(const QString& base) {
+    QTemporaryDir temp;
+    const auto root = base.isEmpty() ? temp.path() : QFileInfo(base).absoluteFilePath();
+    if (!base.isEmpty())
+        check(!QFileInfo::exists(root) && QDir().mkpath(root), "choose a fresh sample directory");
+    QSettings::setDefaultFormat(QSettings::IniFormat);
+    QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, root);
+    Store db(root + "/批注库 (A) #1");
+    auto file = root + "/sample.md";
+    QFile source(file);
+    check(source.open(QIODevice::WriteOnly), "create source");
+    source.close();
+    auto recording = db.begin(file, true);
+    voice::ChunkWriter writer(db.audioDir(recording).toStdWString());
+    writer.append(std::vector<qint16>(16000, 420));
+    writer.seal();
+    writer.append(std::vector<qint16>(32000, 1300));
+    auto clip = db.addClip(recording, file, "L3", "摘要", {}, 8000);
+    db.finish(clip, 32000);
+    db.addTranscript(clip, "机器原文", "local");
+    db.correct(clip, "修订后的内容");
+    db.closeRecording(recording, writer.seal());
+    Sidebar panel(db.root());
+    panel.show();
+    auto* launch = panel.findChild<QPushButton*>("exportNotes");
+    QString previousFormat = "md", previousParent;
+    bool previousAudio = false;
+    for (bool audio : {false, true}) {
+        for (const QString fmt : {"md", "docx", "both"}) {
+            const QString parent = root + "/" + (audio ? "wav-" : "links-") + fmt;
+            check(QDir().mkpath(parent), "create report folder");
+            bool remembered = false;
+            QTimer::singleShot(0, [&] {
+                auto* d = QApplication::activeModalWidget();
+                auto* path = d->findChild<QLineEdit*>("exportDirectory");
+                auto* format = d->findChild<QComboBox*>("exportFormat");
+                auto* attach = d->findChild<QCheckBox*>("includeAudio");
+                auto* open = d->findChild<QCheckBox*>("openAfterExport");
+                remembered =
+                    format->currentData() == previousFormat && attach->isChecked() == previousAudio &&
+                    (previousParent.isEmpty() ||
+                     (!open->isChecked() && QDir::fromNativeSeparators(path->text()) == previousParent));
+                open->setChecked(false);
+                format->setCurrentIndex(format->findData(fmt));
+                attach->setChecked(audio);
+                path->setText(parent);
+                d->findChild<QPushButton*>("exportSubmit")->click();
+            });
+            launch->click();
+            check(remembered, "last folder, format, or audio preferences were lost");
+            QElapsedTimer timer;
+            timer.start();
+            while (!launch->isEnabled() && timer.elapsed() < 30000) {
+                QApplication::processEvents(QEventLoop::AllEvents, 40);
+                QThread::msleep(10);
+            }
+            auto names = QDir(parent).entryList(QDir::Dirs | QDir::NoDotAndDotDot);
+            check(names.size() == 1, "report missing");
+            QDir report(QDir(parent).filePath(names.front()));
+            check(report.exists("review.md") == (fmt != "docx") &&
+                      report.exists("review.docx") == (fmt != "md") && report.exists("audio") == audio,
+                  "incorrect combination of report files and audio");
+            if (audio)
+                check(QDir(report.filePath("audio")).entryList({"*.wav"}, QDir::Files).size() == 2,
+                      "missing standalone WAVs");
+            QStringList reports;
+            if (fmt != "docx")
+                reports << QString::fromUtf8(contents(report.filePath("review.md")));
+            if (fmt != "md")
+                reports << QString::fromUtf8(
+                    wordPart(report.filePath("review.docx"), "word/_rels/document.xml.rels"));
+            for (const auto& text : reports) {
+                if (audio) {
+                    check(text.contains("audio/clip-") && !text.contains("file:///") &&
+                              !text.contains("voicereview://") && !text.contains("原声目录"),
+                          "portable path leak");
+                    continue;
+                }
+                auto links = QRegularExpression(R"re(voicereview://play/[a-f0-9]+/[a-f0-9-]+)re")
+                                 .globalMatch(text);
+                int count = 0;
+                while (links.hasNext()) {
+                    const auto url = links.next().captured();
+                    const auto linked = LocalLinks::resolve(url);
+                    check(linked.directory == db.audioDir(recording), "wrong local player source");
+                    const bool partial = url.endsWith(clip);
+                    check(linked.first == (partial ? 8000 : 0) &&
+                              linked.last == (partial ? 32000 : 48000),
+                          "clip range changed");
+                    voice::ClipReader reader(linked.directory.toStdWString(), linked.first, linked.last);
+                    std::vector<int16_t> audioData(48001);
+                    const auto size = reader.read(audioData);
+                    check(size == size_t(linked.last - linked.first) && audioData[0] == 420 &&
+                              audioData[15999 - linked.first] == 420 &&
+                              audioData[16000 - linked.first] == 1300 && audioData[size - 1] == 1300,
+                          "incorrect samples from the report link");
+                    ++count;
+                }
+                check(count == 2 && !text.contains(".wav"), "local audio links missing from report");
+            }
+            previousFormat = fmt;
+            previousParent = parent;
+            previousAudio = audio;
+        }
+    }
+    check(QDir(db.audioDir(recording)).entryList({"*.flac"}, QDir::Files).size() == 2,
+          "repeated exports duplicated original audio");
+    std::puts("PASS six export combinations, remembered path and preferences, local clip spanning FLAC "
+              "blocks");
 }
 void run() {
     QTemporaryDir project;
@@ -98,11 +214,17 @@ void run() {
                 auto* format = dialog->findChild<QComboBox*>("exportFormat");
                 auto* summary = dialog->findChild<QLabel*>("exportSummary");
                 auto* clips = dialog->findChild<QCheckBox*>("exportClips");
+                auto* attach = dialog->findChild<QCheckBox*>("includeAudio");
                 auto* directory = dialog->findChild<QLineEdit*>("exportDirectory");
                 auto* open = dialog->findChild<QCheckBox*>("openAfterExport");
                 auto* accept = dialog->findChild<QPushButton*>("exportSubmit");
-                check(scope && format && summary && clips && directory && open && accept,
+                check(scope && format && summary && attach && clips && directory && open && accept,
                       "export options are not all available in one dialog");
+                check(!attach->isChecked() && format->currentData() == "md" &&
+                          summary->text().contains("本机"),
+                      "expected report-only defaults, including after cancel");
+                format->setCurrentIndex(format->findData("both"));
+                attach->setChecked(true);
                 check(scope->currentData() == "selected" && summary->text().contains("2 条") &&
                           summary->text().contains("00:02") && !clips->isEnabled(),
                       "hidden selections or unselected full recording affected the preview");
@@ -169,6 +291,8 @@ void run() {
         auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
         auto* summary = dialog->findChild<QLabel*>("exportSummary");
         if (!summary->text().contains("音频不可用") ||
+            dialog->findChild<QComboBox*>("exportFormat")->currentData() != "both" ||
+            dialog->findChild<QCheckBox*>("openAfterExport")->isChecked() ||
             QDir::fromNativeSeparators(dialog->findChild<QLineEdit*>("exportDirectory")->text()) !=
                 parent) {
             problem = "missing recovery notice or last successful export folder";
@@ -205,6 +329,10 @@ int main(int argc, char** argv) {
     app.setOrganizationName("VoiceReviewFixture");
     app.setApplicationName("ExportDialog");
     try {
+        if (app.arguments().value(1) == "--combinations") {
+            combinations(app.arguments().value(2));
+            return 0;
+        }
         run();
         std::puts(
             "PASS unified export, filtered multi-select, WAV duration, revision and document switch");

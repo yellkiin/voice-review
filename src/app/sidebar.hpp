@@ -25,6 +25,7 @@ class PdfReader;
 class Playback;
 class SumatraReview;
 class SettingsDialog;
+class RevisionDialog;
 class GuideDialog;
 namespace voice {
 class HostHighlights;
@@ -97,6 +98,8 @@ class Sidebar : public QWidget {
     bool listTrash_ = false;
     int visibleCount_ = 0;
     QTextEdit* correction_;
+    QPushButton *editRaw_, *editRevision_;
+    QPointer<RevisionDialog> revision_;
     QAction* copyTranscript_;
     QPushButton *locateButton_, *exportButton_, *resumeDocument_;
     QLabel* emptyList_;
@@ -119,6 +122,7 @@ class Sidebar : public QWidget {
     void changeTrashView();
     bool retryDrafts();
     void updateSaveState();
+    void openRevision(bool fromOriginal);
     void hideToTray();
     void restoreSidebar();
     void showHelp(const QString& topic = {}, QWidget* owner = nullptr);

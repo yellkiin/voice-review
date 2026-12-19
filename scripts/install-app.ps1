@@ -162,6 +162,19 @@ try {
         foreach ($file in $leases) { [IO.File]::Delete($file.Name) }
         foreach ($file in $leases) { $file.Dispose() }
         $leases.Clear()
+        # Only remove a playback command owned by one of the just-uninstalled versions.
+        $protocol = 'Software\Classes\voicereview'
+        $owner = [Microsoft.Win32.Registry]::GetValue("HKEY_CURRENT_USER\$protocol",'VoiceReviewOwner','')
+        $command = [Microsoft.Win32.Registry]::GetValue("HKEY_CURRENT_USER\$protocol\shell\open\command",'','')
+        if ($owner -ceq 'VoiceReview') {
+            foreach ($id in $state.versions) {
+                $exe = Join-Path (Get-VersionDirectory $id) 'VoiceReview.exe'
+                if ($command -ieq ('"'+$exe+'" --play-link "%1"')) {
+                    [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree($protocol,$false)
+                    break
+                }
+            }
+        }
         if ($registryOwner -ieq $homeDir) { [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKey($regPath,$false) }
         foreach($folder in ($folders | Sort-Object Length -Descending)) { Remove-EmptyFolder $folder }
         Remove-EmptyFolder $versionsDir

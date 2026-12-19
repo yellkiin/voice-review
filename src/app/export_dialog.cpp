@@ -10,6 +10,7 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QPushButton>
+#include <QSettings>
 #include <QStandardPaths>
 #include <QVBoxLayout>
 
@@ -33,6 +34,7 @@ ExportDialog::ExportDialog(const QList<Note>& notes, const QSet<QString>& select
     setWindowTitle("导出报告");
     setObjectName("exportDialog");
     setMinimumWidth(410);
+    QSettings settings;
     auto* layout = new QVBoxLayout(this);
     layout->setContentsMargins(20, 18, 20, 16);
     layout->setSpacing(9);
@@ -68,9 +70,10 @@ ExportDialog::ExportDialog(const QList<Note>& notes, const QSet<QString>& select
         scope_->setCurrentIndex(scope_->count() - 1);
     format_ = new QComboBox;
     format_->setObjectName("exportFormat");
-    format_->addItem("Markdown 和 Word", "both");
     format_->addItem("Markdown（.md）", "md");
     format_->addItem("Word（.docx）", "docx");
+    format_->addItem("Markdown 和 Word", "both");
+    format_->setCurrentIndex(qMax(0, format_->findData(settings.value("exportFormat", "md"))));
     auto* row = new QHBoxLayout;
     auto field = [&](const QString& label, QComboBox* input) {
         auto* column = new QVBoxLayout;
@@ -85,11 +88,20 @@ ExportDialog::ExportDialog(const QList<Note>& notes, const QSet<QString>& select
     field("导出范围", scope_);
     field("报告格式", format_);
     layout->addLayout(row);
-    clips_ = new QCheckBox("全局录音内的选区也另存为独立 WAV");
+    withAudio_ = new QCheckBox("同时导出音频（WAV）");
+    withAudio_->setObjectName("includeAudio");
+    withAudio_->setChecked(settings.value("exportAudio", false).toBool());
+    layout->addWidget(withAudio_);
+    audioHint_ = new QLabel;
+    audioHint_->setObjectName("muted");
+    audioHint_->setWordWrap(true);
+    layout->addWidget(audioHint_);
+    clips_ = new QCheckBox("为全局录音内的选区另存独立 WAV");
     clips_->setObjectName("exportClips");
-    clips_->setChecked(true);
+    clips_->setChecked(settings.value("exportClips", true).toBool());
     layout->addWidget(clips_);
     connect(scope_, &QComboBox::currentIndexChanged, this, [this] { updateSummary(); });
+    connect(withAudio_, &QCheckBox::toggled, this, [this] { updateSummary(); });
     connect(clips_, &QCheckBox::toggled, this, [this] { updateSummary(); });
     updateSummary();
 
@@ -125,7 +137,7 @@ ExportDialog::ExportDialog(const QList<Note>& notes, const QSet<QString>& select
     auto* footer = new QHBoxLayout;
     open_ = new QCheckBox("导出后打开文件夹");
     open_->setObjectName("openAfterExport");
-    open_->setChecked(true);
+    open_->setChecked(settings.value("openAfterExport", true).toBool());
     footer->addWidget(open_);
     footer->addStretch();
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel);
@@ -152,14 +164,22 @@ ExportDialog::ExportDialog(const QList<Note>& notes, const QSet<QString>& select
 const QList<Note>& ExportDialog::notes() const {
     return scopes_.at(scope_->currentIndex());
 }
-QString ExportDialog::format() const {
-    return format_->currentData().toString();
+ExportPreferences ExportDialog::preferences() const {
+    return {directory(), format_->currentData().toString(), withAudio_->isChecked(), clips_->isChecked(),
+            open_->isChecked()};
 }
-bool ExportDialog::separateClips() const {
-    return clips_->isEnabled() && clips_->isChecked();
+void ExportPreferences::save(QSettings& settings) const {
+    settings.setValue("exportFolder", directory);
+    settings.setValue("exportFormat", format);
+    settings.setValue("exportAudio", withAudio);
+    settings.setValue("exportClips", separateClips);
+    settings.setValue("openAfterExport", openFolder);
+    settings.sync();
 }
-bool ExportDialog::openFolder() const {
-    return open_->isChecked();
+ReportAudio ExportPreferences::audioMode() const {
+    if (!withAudio)
+        return ReportAudio::LocalLinks;
+    return separateClips ? ReportAudio::SeparateWav : ReportAudio::SharedWav;
 }
 QString ExportDialog::directory() const {
     return QDir::fromNativeSeparators(directory_->text().trimmed());
@@ -184,11 +204,19 @@ void ExportDialog::updateSummary() {
         samples += length;
         files += 1 + (length - 1) / ExportAudio::volumeSamples;
     }
-    clips_->setEnabled(anyCovered);
-    clips_->setVisible(anyCovered);
+    const bool portable = withAudio_->isChecked();
+    withAudio_->setEnabled(files > 0);
+    clips_->setEnabled(portable && anyCovered);
+    clips_->setVisible(portable && anyCovered);
+    audioHint_->setVisible(files > 0);
+    audioHint_->setText(portable
+                            ? "音频随报告保存。分享时，请发送整个导出文件夹。"
+                            : "报告会写入原声目录。首次导出时，为当前 Windows 用户注册本机回听链接。");
     auto message = QString("%1 条批注").arg(included.size());
-    if (files)
+    if (files && portable)
         message += QString("  ·  %1 个 WAV，合计 %2").arg(files).arg(duration(samples));
+    else if (files)
+        message += "  ·  本机回听，不复制音频";
     if (missing)
         message += QString("  ·  %1 条音频不可用，仅导出文字").arg(missing);
     summary_->setText(message);

@@ -3,6 +3,8 @@
 #include <QHash>
 #include <algorithm>
 
+enum class ReportAudio { LocalLinks, SharedWav, SeparateWav };
+
 // The preview and WAV renderer must agree on which attachments a report contains.
 class ExportAudio {
   public:

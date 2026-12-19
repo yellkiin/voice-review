@@ -2225,7 +2225,8 @@ void Sidebar::editSettings() {
     }
     SettingsActions actions{[this](unsigned mods, unsigned key) { return registerShortcut(mods, key); },
                             [this](const QString& model) { setup("InstallLocal", model); },
-                            [this] { setup("SetKey", {}); }, [this] { installCodeBridge(); },
+                            [this](const QString& service) { setup("SetKey", service); },
+                            [this] { installCodeBridge(); },
                             [this](const QString& topic) { showHelp(topic, settingsPanel_); }};
     settingsPanel_ =
         new SettingsDialog(settings_, std::move(actions), shortcutMods_, shortcutKey_, this);
@@ -2245,12 +2246,12 @@ void Sidebar::setup(const QString& action, const QString& model) {
     display();
     const bool local = action == "InstallLocal";
     settingsStatus(local ? QString("正在安装 %1 模型…").arg(model) : "正在打开凭据设置…");
-    jobs_.settings(action, model, [this, model, local](bool ok, const QString& msg) {
+    const QString success = local ? QString("%1 模型已就绪，可以离线转写").arg(model)
+                                  : (model == "openai" ? "OpenAI 密钥已保存" : "DeepSeek 密钥已保存");
+    jobs_.settings(action, model, [this, success](bool ok, const QString& msg) {
         working_ = false;
         display();
-        settingsStatus(
-            ok ? (local ? QString("%1 模型已就绪，可以离线转写").arg(model) : "DeepSeek 密钥已保存")
-               : msg);
+        settingsStatus(ok ? success : msg);
     });
 }
 
@@ -2313,30 +2314,58 @@ void Sidebar::transcribe(bool wholeDocument, bool chooseOptions) {
         return;
     const auto file = QFileInfo(document_).fileName();
     auto provider = settings_.value("provider", "local").toString();
-    if (!wholeDocument || chooseOptions || provider == "deepseek") {
+    const auto keywords = settings_.value("openaiKeywords").toStringList();
+    if (!wholeDocument || chooseOptions || provider != "local") {
         QDialog dialog(this);
-        dialog.setWindowTitle(wholeDocument ? "全文档转写" : "转写所选批注");
+        dialog.setWindowTitle(wholeDocument && !chooseOptions && list_->property("filtered").toBool()
+                                  ? "转写匹配项"
+                                  : (wholeDocument ? "全文档转写" : "转写所选批注"));
+        dialog.setMinimumWidth(370);
         auto* layout = new QVBoxLayout(&dialog);
         auto* scope = new QLabel(QString("%1 · %2 条已结束的录音").arg(file).arg(ids.size()));
         labelText(scope);
         layout->addWidget(scope);
         layout->addWidget(new QLabel("识别引擎"));
         auto* engine = new QComboBox;
+        engine->setObjectName("transcriptionProvider");
         engine->addItem("本地免费", "local");
+        engine->addItem("OpenAI · GPT-Transcribe", "openai");
         engine->addItem("DeepSeek 云端", "deepseek");
-        engine->setCurrentIndex(provider == "deepseek" ? 1 : 0);
+        engine->setCurrentIndex(std::max(0, engine->findData(provider)));
         layout->addWidget(engine);
-        auto* cloud = new QLabel("所选录音将上传到 DeepSeek，按你的账户计费。", &dialog);
+        auto* cloud = new QLabel(&dialog);
         labelText(cloud);
         layout->addWidget(cloud);
-        cloud->setVisible(engine->currentData() == "deepseek");
-        connect(engine, &QComboBox::currentIndexChanged, &dialog,
-                [=] { cloud->setVisible(engine->currentData() == "deepseek"); });
         auto* onlyMissing =
             new QCheckBox(QString("仅转写尚无原稿的 %1 条").arg(missing.size()), &dialog);
         onlyMissing->setObjectName("onlyUntranscribed");
         onlyMissing->setVisible((wholeDocument || ids.size() > 1) && missing.size() < ids.size());
         layout->addWidget(onlyMissing);
+        auto describeUpload = [=, this] {
+            const auto service = engine->currentData().toString();
+            cloud->setVisible(service != "local");
+            if (service == "local")
+                return;
+            const auto& selected = onlyMissing->isChecked() ? missing : ids;
+            qint64 samples = 0;
+            for (const auto& id : selected) {
+                const auto note = notes_.value(id);
+                samples += note.end - note.start;
+            }
+            const auto seconds = (samples + voice::sampleRate - 1) / voice::sampleRate;
+            const auto duration = QString("%1 分 %2 秒").arg(seconds / 60).arg(seconds % 60);
+            const auto name = service == "openai" ? QString("OpenAI") : QString("DeepSeek");
+            QString message = QString("将上传到 %1 的录音共 %2 条，合计约 %3。费用计入对应的 API 账户。")
+                                  .arg(name)
+                                  .arg(selected.size())
+                                  .arg(duration);
+            if (service == "openai" && !keywords.isEmpty())
+                message += "\n随录音发送的术语为 " + keywords.join("、");
+            cloud->setText(message);
+        };
+        connect(engine, &QComboBox::currentIndexChanged, &dialog, describeUpload);
+        connect(onlyMissing, &QCheckBox::toggled, &dialog, describeUpload);
+        describeUpload();
         auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
         auto* begin = buttons->button(QDialogButtonBox::Ok);
         begin->setText("开始转写");
@@ -2356,7 +2385,12 @@ void Sidebar::transcribe(bool wholeDocument, bool chooseOptions) {
     batch_->notes = ids;
     batch_->documentName = file;
     batch_->provider = provider;
-    batch_->model = settings_.value("model", "base").toString();
+    if (provider == "openai") {
+        batch_->model = "gpt-transcribe";
+        batch_->keywords = keywords;
+    } else if (provider == "local") {
+        batch_->model = settings_.value("model", "base").toString();
+    }
     working_ = true;
     display();
     nextTranscription();
@@ -2380,7 +2414,8 @@ void Sidebar::nextTranscription() {
                        .arg(batch.started)
                        .arg(batch.notes.size()));
             jobs_.transcribe(
-                *note, batch.provider, batch.model, [this, id, title](bool ok, const QString& result) {
+                *note, batch.provider, batch.model, batch.keywords,
+                [this, id, title](bool ok, const QString& result) {
                     auto& batch = *batch_;
                     try {
                         if (ok) {
@@ -2396,9 +2431,9 @@ void Sidebar::nextTranscription() {
                             } else {
                                 ++batch.skipped;
                             }
-                            if (batch.provider == "deepseek") {
+                            if (batch.provider == "deepseek" || batch.provider == "openai") {
                                 QDir dir(db_.root() + "/jobs");
-                                const auto name = id + "-deepseek.json";
+                                const auto name = id + "-" + batch.provider + ".json";
                                 for (const auto& file :
                                      dir.entryList({name, name + ".part-*"}, QDir::Files))
                                     dir.remove(file);
@@ -2434,7 +2469,8 @@ void Sidebar::nextTranscription() {
         const auto note = notes_.constFind(selected_);
         const auto term = search_->text().trimmed();
         const auto* item = displayedNotes_.value(selected_);
-        if (note != notes_.cend() && item && !matchesFilter(*note, *item, term, missingOnly_->isChecked())) {
+        if (note != notes_.cend() && item &&
+            !matchesFilter(*note, *item, term, missingOnly_->isChecked())) {
             const QSignalBlocker searchBlock(search_), pendingBlock(missingOnly_);
             search_->clear();
             missingOnly_->setChecked(false);

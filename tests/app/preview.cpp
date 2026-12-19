@@ -47,8 +47,10 @@ int main(int argc, char** argv) {
     QSettings::setDefaultFormat(QSettings::IniFormat);
     QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, project.path());
     QSettings prefs;
-    if (page == "settings")
+    if (page == "settings") {
+        prefs.setValue("provider", "openai");
         prefs.setValue("model", "large-v3-turbo-q5_0");
+    }
     prefs.setValue("hotMods", MOD_CONTROL | MOD_ALT | MOD_SHIFT);
     prefs.setValue("hotKey", int('Y'));
     app.styleHints()->setColorScheme(page == "dark" ? Qt::ColorScheme::Dark : Qt::ColorScheme::Light);

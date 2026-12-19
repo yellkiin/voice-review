@@ -173,7 +173,8 @@ int main(int argc, char** argv) {
                                           "shortcut mapping differs from Windows");
                                     return occupied ? QStringLiteral("快捷键已被占用") : QString();
                                 },
-                                [&](const QString& model) { installation = model; }, [&] { ++cloud; },
+                                [&](const QString& model) { installation = model; },
+                                [&](const QString& service) { cloud += service == "deepseek"; },
                                 [&] { ++code; }, [&](const QString& page) { topic = page; }};
         QSettings clean(dir.filePath("fresh.ini"), QSettings::IniFormat);
         SettingsDialog fresh(clean, actions, MOD_CONTROL | MOD_ALT, 'J');

@@ -146,7 +146,7 @@ void ServiceJobs::run(QString action,
             Qt::QueuedConnection);
     });
 }
-void ServiceJobs::transcribe(Note n, QString provider, QString model, Done done) {
+void ServiceJobs::transcribe(Note n, QString provider, QString model, QStringList keywords, Done done) {
     auto root = root_;
     QDir().mkpath(root + "/jobs");
     run(
@@ -155,10 +155,11 @@ void ServiceJobs::transcribe(Note n, QString provider, QString model, Done done)
             QJsonArray waves;
             for (const auto& volume : makeVolumes(n, root, dir, 16000LL * 60 * 30, cancel))
                 waves.append(volume.toObject().value("wave"));
-            QJsonObject request{{"provider", provider},
-                                {"language", "auto"},
-                                {"model", model},
-                                {"checkpoint", root + "/jobs/" + n.id + "-deepseek.json"}};
+            QJsonObject request{{"provider", provider}, {"language", "auto"}, {"model", model}};
+            if (provider == "openai" || provider == "deepseek")
+                request["checkpoint"] = root + "/jobs/" + n.id + "-" + provider + ".json";
+            if (provider == "openai" && !keywords.isEmpty())
+                request["keywords"] = QJsonArray::fromStringList(keywords);
             if (waves.size() == 1)
                 request["wave"] = waves[0];
             else
@@ -205,8 +206,9 @@ void ServiceJobs::exportNotes(QList<Note> notes, QString target, QString format,
         },
         done);
 }
-void ServiceJobs::settings(QString action, QString model, Done done) {
+void ServiceJobs::settings(QString action, QString option, Done done) {
+    const QString field = action == "SetKey" ? "provider" : "model";
     run(
-        action, [model](const QString&, std::stop_token) { return QJsonObject{{"model", model}}; },
-        done);
+        action,
+        [field, option](const QString&, std::stop_token) { return QJsonObject{{field, option}}; }, done);
 }

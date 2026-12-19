@@ -50,7 +50,9 @@ Word、Excel 和 PowerPoint 会在滚动途中更新黄色高亮。VS Code 由�
 
 每条卡片保存创建时的原文与位置。严格复核只在当前宿主能证明身份时确认选区；在 VS Code 中也可主动查看候选位置、核对后重新绑定。各宿主和视图的边界见[真机测试记录](docs/host-acceptance.md)。
 
-## 两种转写方式
+## 语音转写
+
+- **OpenAI · GPT-Transcribe。** 在「设置 → 语音转写」点「设置 OpenAI API Key」，保存项目密钥。可用逗号分隔专业术语。选中录音点「转文字」即可选择 OpenAI。确认后只上传选定的语音及自填术语，长录音自动分段。费用记在密钥所属的 API 组织。[项目密钥](https://platform.openai.com/api-keys) · [额度](https://platform.openai.com/settings/organization/billing/credit-grants) · [模型与价格](https://developers.openai.com/api/docs/models/gpt-transcribe)
 
 - **本地免费。** 从「设置 → 语音转写」按需安装多语种 Whisper Base、Small 或 Turbo。Base 默认快速起稿，Turbo 可用于重要术语复核。首次安装需要下载，之后可断网使用，没有调用次数和分钟额度。录音时无需加载模型。[本机中文和技术词实测](docs/offline-asr.md) · [whisper.cpp](https://github.com/ggml-org/whisper.cpp)
 - **DeepSeek。** 在「设置 → 语音转写」点「设置 API Key」保存个人 API Key。只在选择该引擎并发起转写时提交相应的音频。长录音会自动分段，当前费率见[官方语音识别文档](https://api-docs.deepseek.com/zh-cn/guides/asr/)。

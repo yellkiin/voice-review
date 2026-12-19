@@ -7,6 +7,9 @@
 #include <QElapsedTimer>
 #include <QFile>
 #include <QLabel>
+#include <QLineEdit>
+#include <QDialogButtonBox>
+#include <QTabWidget>
 #include <QListWidget>
 #include <QTest>
 #include <QProcess>
@@ -54,6 +57,65 @@ QString add(Store& db, const QString& file, int sample, bool full = true) {
     }
     db.closeRecording(recording, end);
     return id;
+}
+void openai(const QString& root) {
+    QSettings::setDefaultFormat(QSettings::IniFormat);
+    QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, root);
+    Store db(root + "/library");
+    auto doc = root + "/原文.md";
+    write(doc, "sample");
+    const auto first = add(db, doc, 41);
+    const auto second = add(db, doc, 42, false);
+    db.correct(first, "保留修订");
+    Sidebar panel(db.root());
+    panel.show();
+    panel.findChild<QPushButton*>("openSettings")->click();
+    auto* settings = panel.findChild<QDialog*>("settingsDialog");
+    settings->findChild<QTabWidget*>("settingsTabs")->setCurrentIndex(1);
+    auto* provider = settings->findChild<QComboBox*>("provider");
+    auto* terms = settings->findChild<QLineEdit*>("openaiKeywords");
+    auto* setKey = settings->findChild<QPushButton*>("setOpenAIKey");
+    check(setKey && terms && provider->findData("openai") >= 0, "OpenAI settings missing");
+    provider->setCurrentIndex(provider->findData("openai"));
+    terms->setText("MATLAB，Python, MATLAB");
+    terms->setModified(true);
+    setKey->click();
+    waitUntil([&] { return QFile::exists(root + "/openai-key-request"); });
+    waitUntil([&] { return panel.findChild<QPushButton*>("transcribeAll")->isEnabled(); });
+    settings->findChild<QDialogButtonBox*>("settingsButtons")->button(QDialogButtonBox::Save)->click();
+    check(QSettings().value("provider") == "openai", "OpenAI default not saved");
+    auto* all = panel.findChild<QPushButton*>("transcribeAll");
+    auto confirm = [&](bool accept, bool whole) {
+        bool informed = false;
+        QTimer::singleShot(0, [&] {
+            auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+            if (!dialog)
+                return;
+            for (auto* label : dialog->findChildren<QLabel*>())
+                if (label->isVisible() && label->text().contains("OpenAI") &&
+                    label->text().contains("MATLAB"))
+                    informed = true;
+            if (accept)
+                dialog->accept();
+            else
+                dialog->reject();
+        });
+        (whole ? all : panel.findChild<QPushButton*>("transcribeSelected"))->click();
+        check(informed, "missing OpenAI upload scope or keyword disclosure");
+    };
+    confirm(false, true);
+    check(db.transcriptHistory(first).isEmpty() && db.transcriptHistory(second).isEmpty(),
+          "cancelled cloud task was sent");
+    confirm(true, false);
+    waitUntil([&] { return all->text() == "全部转写"; });
+    check(db.items(doc).last().raw == "openai 42" && db.transcriptHistory(first).isEmpty(),
+          "wrong single recording");
+    confirm(true, true);
+    waitUntil([&] { return all->text() == "全部转写"; });
+    check(db.items(doc).first().raw == "openai 41" && db.items(doc).first().correction == "保留修订" &&
+              db.transcriptHistory(second).size() == 2 &&
+              db.transcriptHistory(second).front().contains("openai"),
+          "OpenAI results or human revision misplaced");
 }
 void run(const QString& root) {
     QSettings::setDefaultFormat(QSettings::IniFormat);
@@ -280,7 +342,11 @@ int main(int argc, char** argv) {
             live(app.arguments().mid(2));
             return 0;
         }
-        if (app.arguments().size() == 2) {
+        if (app.arguments().size() == 3 && app.arguments().at(1) == "--openai-client") {
+            openai(app.arguments().at(2));
+            return 0;
+        }
+        if (app.arguments().size() == 2 && app.arguments().at(1) != "--openai") {
             run(app.arguments().at(1));
             return 0;
         }
@@ -297,8 +363,19 @@ param($Action,$Request,$Result)
 $ErrorActionPreference='Stop'
 $root=Split-Path $PSScriptRoot
 $data=Get-Content -Raw -Encoding UTF8 -LiteralPath $Request | ConvertFrom-Json
+if ($Action -eq 'SetKey' -and $data.provider -eq 'openai') {
+    [IO.File]::WriteAllText((Join-Path $root 'openai-key-request'),'ok')
+    [IO.File]::WriteAllText($Result,'{"ok":true}')
+    exit 0
+}
 $audio=[IO.File]::ReadAllBytes($data.wave)
 $sample=[BitConverter]::ToInt16($audio,44)
+if ($data.provider -eq 'openai') {
+    if ($data.model -ne 'gpt-transcribe' -or ($data.keywords -join '|') -ne 'MATLAB|Python' -or
+        !$data.checkpoint.EndsWith('-openai.json')) { throw 'OpenAI request mismatch' }
+    [IO.File]::WriteAllText($Result,(@{ok=$true;text="openai $sample"}|ConvertTo-Json -Compress))
+    exit 0
+}
 if (Test-Path -LiteralPath (Join-Path $root 'hold')) {
     [IO.File]::WriteAllText((Join-Path $root 'entered'),'ok')
     while (Test-Path -LiteralPath (Join-Path $root 'hold')) { Start-Sleep -Milliseconds 20 }
@@ -307,8 +384,16 @@ $r=if ($sample -eq 22) { @{ok=$false;error='fixture audio failure'} }
    else { @{ok=$true;text="sample $sample"} }
 [IO.File]::WriteAllText($Result,($r | ConvertTo-Json))
 )PS");
-        const auto result = QProcess::execute(runner, {fixture.path()});
+        const bool checkingOpenAI = app.arguments().contains("--openai");
+        const auto result =
+            QProcess::execute(runner, checkingOpenAI ? QStringList{"--openai-client", fixture.path()}
+                                                     : QStringList{fixture.path()});
         check(result == 0, "batch client failed");
+        if (checkingOpenAI) {
+            std::puts("PASS OpenAI settings, keywords, single and batch routing, cancellation, history "
+                      "and revision");
+            return 0;
+        }
         std::puts("PASS batch Ctrl/Shift, document scope, repeat and empty history, cancellation and "
                   "deletion");
         return 0;

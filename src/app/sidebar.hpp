@@ -145,7 +145,7 @@ class Sidebar : public QWidget {
     void chooseFile();
     void exportNotes();
     struct TranscriptionBatch {
-        QStringList notes, failures;
+        QStringList notes, failures, keywords;
         QString provider, model, documentName;
         int started = 0, saved = 0, skipped = 0;
         bool cancelled = false;

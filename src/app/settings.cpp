@@ -7,6 +7,8 @@
 #include <QHBoxLayout>
 #include <QKeySequenceEdit>
 #include <QLabel>
+#include <QLineEdit>
+#include <QRegularExpression>
 #include <QPushButton>
 #include <QScrollArea>
 #include <QSettings>
@@ -85,7 +87,7 @@ SettingsDialog::SettingsDialog(QSettings& preferences, SettingsActions actions, 
     : QDialog(parent), preferences_(preferences), actions_(std::move(actions)) {
     setObjectName("settingsDialog");
     setWindowTitle("设置 · 语音批注");
-    resize(530, 455);
+    resize(530, 545);
     auto* outer = new QVBoxLayout(this);
     outer->setContentsMargins(17, 16, 17, 14);
     outer->setSpacing(10);
@@ -118,8 +120,10 @@ SettingsDialog::SettingsDialog(QSettings& preferences, SettingsActions actions, 
     recording->addStretch();
 
     auto* speech = page(tabs_, "语音转写");
-    provider_ =
-        choices(preferences_, "provider", {{"本地 Whisper", "local"}, {"DeepSeek 云端", "deepseek"}});
+    provider_ = choices(preferences_, "provider",
+                        {{"本地 Whisper", "local"},
+                         {"OpenAI · GPT-Transcribe", "openai"},
+                         {"DeepSeek 云端", "deepseek"}});
     field(speech, "默认识别引擎", provider_);
     hint(speech, "转写前可以为本次选中的录音更换引擎。");
     speech->addSpacing(5);
@@ -145,10 +149,18 @@ SettingsDialog::SettingsDialog(QSettings& preferences, SettingsActions actions, 
     connect(install, &QPushButton::clicked, this,
             [this] { actions_.installModel(model_->currentData().toString()); });
     speech->addSpacing(5);
-    auto* key = action("setDeepSeekKey", "设置 API Key…");
-    field(speech, "DeepSeek 云端", key)->addStretch();
-    hint(speech, "密钥由 Windows 凭据管理器保存。启动云端转写时，会向 DeepSeek 发送所选录音。");
-    connect(key, &QPushButton::clicked, this, [this] { actions_.setCloudKey(); });
+    auto* openai = action("setOpenAIKey", "设置 OpenAI API Key…");
+    auto* key = action("setDeepSeekKey", "设置 DeepSeek API Key…");
+    field(speech, "云端转写", openai)->addWidget(key, 1);
+    connect(openai, &QPushButton::clicked, this, [this] { actions_.setCloudKey("openai"); });
+    connect(key, &QPushButton::clicked, this, [this] { actions_.setCloudKey("deepseek"); });
+    hint(speech, "密钥分开存入 Windows 凭据管理器。云端转写会在确认后上传所选录音。");
+    openaiKeywords_ = new QLineEdit(preferences_.value("openaiKeywords").toStringList().join("，"));
+    openaiKeywords_->setObjectName("openaiKeywords");
+    openaiKeywords_->setPlaceholderText("例如 MATLAB，Python，卡尔曼滤波");
+    openaiKeywords_->setMaxLength(800);
+    field(speech, "OpenAI 专业术语（可选）", openaiKeywords_);
+    hint(speech, "用逗号分隔。填写的术语会随录音传给 OpenAI，帮助识别专有名词。");
     speech->addStretch();
 
     auto* editors = page(tabs_, "编辑器连接");
@@ -217,6 +229,20 @@ bool SettingsDialog::captureRegisteredShortcut(unsigned mods, unsigned key) {
 }
 
 void SettingsDialog::save() {
+    QStringList terms;
+    if (openaiKeywords_->isModified()) {
+        for (const auto& value : openaiKeywords_->text().split(QRegularExpression("[,，、;；]"))) {
+            const auto term = value.trimmed();
+            if (!term.isEmpty() && !terms.contains(term, Qt::CaseInsensitive))
+                terms.append(term);
+        }
+        if (openaiKeywords_->text().contains(QRegularExpression("[<>\r\n]"))) {
+            tabs_->setCurrentIndex(1);
+            openaiKeywords_->setFocus();
+            report("专业术语中请去掉尖括号和换行符");
+            return;
+        }
+    }
     const auto sequence = shortcut_->keySequence();
     const auto key = sequence.isEmpty() ? QKeyCombination{} : sequence[0];
     const auto modifiers = key.keyboardModifiers();
@@ -250,6 +276,8 @@ void SettingsDialog::save() {
             !preferences_.contains(choice->objectName()))
             preferences_.setValue(choice->objectName(), choice->currentData());
     }
+    if (openaiKeywords_->isModified())
+        preferences_.setValue("openaiKeywords", terms);
     preferences_.sync();
     if (preferences_.status() != QSettings::NoError) {
         report("Windows 未能写入当前用户的设置");

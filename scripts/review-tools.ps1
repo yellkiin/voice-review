@@ -1,5 +1,6 @@
 ﻿# Windows PowerShell 5.1 service interface. Request/result files use UTF-8.
-# SetKey: {} opens a password dialog. {"input":"stdin"} reads a redirected line.
+# SetKey: {"provider":"openai"} or {"provider":"deepseek"} opens a password dialog.
+# Omitted provider selects the original DeepSeek slot. input=stdin reads a redirected line.
 # InstallLocal: {"model":"base"}; optional archivePath/modelPath import official files.
 param(
     [Parameter(Mandatory)][string]$Action,
@@ -26,7 +27,7 @@ try {
         }
         SetKey {
             Add-Type -Path (Join-Path $services 'Credentials.cs')
-            . (Join-Path $services 'DeepSeek.ps1')
+            . (Join-Path $services 'CloudTranscription.ps1')
             Set-ReviewKey $options
             $answer = @{ok=$true}
         }
@@ -40,17 +41,18 @@ try {
                     Invoke-WhisperText @{wave=$wave;model=$options.model;language=$options.language}
                 }
                 $answer = @{ok=$true;text=$text}
-            } elseif ($options.provider -eq 'deepseek') {
+            } elseif ($options.provider -in 'deepseek','openai') {
                 Add-Type -AssemblyName System.Net.Http
                 Add-Type -Path (Join-Path $services 'Credentials.cs')
-                . (Join-Path $services 'DeepSeek.ps1')
-                $key = [VoiceReview.Credentials]::Get()
-                if (!$key) { throw '请先设置 DeepSeek API Key。' }
+                . (Join-Path $services 'CloudTranscription.ps1')
+                $provider = Get-CloudProvider $options.provider
+                $key = [VoiceReview.Credentials]::Get($provider)
+                if (!$key) { throw "请先在「设置 → 语音转写」中配置 $provider API Key。" }
                 $client = [Net.Http.HttpClient]::new()
                 try {
                     $client.Timeout=[TimeSpan]::FromMinutes(10)
                     $text=Invoke-OrderedTranscription $waves $options.checkpoint {param($wave,$partPath)
-                        Invoke-DeepSeekText -Wave $wave -Key $key -Client $client -Checkpoint $partPath
+                        Invoke-CloudText -Provider $provider -Wave $wave -Key $key -Client $client -Checkpoint $partPath -Keywords $options.keywords
                     }
                     $answer = @{ok=$true;text=$text}
                 } finally { $client.Dispose() }

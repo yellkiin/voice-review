@@ -98,8 +98,8 @@ int main(int argc, char** argv) {
     edit->undo();
     check(edit->toPlainText() == "第二条", "background completion disrupted the active draft");
     list->setCurrentRow(0);
-    action("删除这条批注")->trigger();
-    action("查看／离开回收站")->trigger();
+    panel.findChild<QAction*>("deleteNotes")->trigger();
+    panel.findChild<QPushButton*>("trashToggle")->click();
     copy->trigger();
     check(!edit->isEnabled() && store.items(path, true).front().correction == "第一条",
           "recycled note changed through the copy menu");

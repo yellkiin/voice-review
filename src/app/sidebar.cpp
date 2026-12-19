@@ -16,6 +16,7 @@
 #include <QCheckBox>
 #include <QCursor>
 #include <QComboBox>
+#include <QContextMenuEvent>
 #include <QDateTime>
 #include <QDesktopServices>
 #include <QDir>
@@ -114,7 +115,8 @@ Sidebar::Sidebar(QString project) : db_(project), jobs_(this, project) {
     buildUi();
     qApp->installEventFilter(this);
     QFile::remove(db_.root() + "/tmp/playback.wav");
-    auto recover = [this] {
+    auto* retryRecovery = menu_->addAction("重试恢复中断录音");
+    auto recover = [this, retryRecovery] {
         int failed = 0, recovered = 0;
         for (const auto& r : db_.interruptedRecordings()) {
             if (r == recording_)
@@ -135,19 +137,22 @@ Sidebar::Sidebar(QString project) : db_(project), jobs_(this, project) {
                 ++failed;
             }
         }
+        retryRecovery->setVisible(failed > 0);
         if (failed)
             status(QString("%1 条录音待恢复，可从「更多」重试").arg(failed));
         else if (recovered)
             status(QString("已检查 %1 条中断录音").arg(recovered));
     };
     guard(recover);
-    menu_->addAction("重试恢复中断录音", this, [this, recover] {
+    connect(retryRecovery, &QAction::triggered, this, [this, recover] {
         guard([&] {
             status("已检查中断录音");
             recover();
             refresh();
         });
     });
+    menu_->addSeparator();
+    menu_->addAction("退出语音批注", this, &QWidget::close);
     auto handle = reinterpret_cast<HWND>(winId());
     connect(qApp, &QGuiApplication::focusWindowChanged, this, [this] { syncGlobalShortcut(); });
     SetPropW(handle, sidebarWindowProperty, reinterpret_cast<HANDLE>(1));
@@ -313,6 +318,19 @@ void Sidebar::restoreSidebar() {
 }
 bool Sidebar::eventFilter(QObject* sender, QEvent* event) {
     const auto type = event->type();
+    if (type == QEvent::ContextMenu && sender == list_->viewport()) {
+        auto* context = static_cast<QContextMenuEvent*>(event);
+        const bool keyboard = context->reason() == QContextMenuEvent::Keyboard;
+        auto* item = keyboard ? list_->currentItem() : list_->itemAt(context->pos());
+        if (!item || item->isHidden())
+            return true;
+        if (!item->isSelected())
+            list_->setCurrentItem(item, QItemSelectionModel::ClearAndSelect);
+        list_->setFocus();
+        const auto point = keyboard ? list_->visualItemRect(item).center() : context->pos();
+        noteMenu_->popup(list_->viewport()->mapToGlobal(point));
+        return true;
+    }
     if (type != QEvent::MouseButtonPress && type != QEvent::MouseMove &&
         type != QEvent::MouseButtonRelease)
         return false;
@@ -415,6 +433,7 @@ void Sidebar::buildUi() {
     closeButton(top, "hideToTray");
     new QShortcut(QKeySequence(Qt::ALT | Qt::Key_F4), this, [this] { hideToTray(); });
     menu_ = new QMenu(this);
+    menu_->setObjectName("moreMenu");
     auto* more = new QToolButton;
     more->setText("更多");
     more->setMenu(menu_);
@@ -527,10 +546,14 @@ void Sidebar::buildUi() {
     listTitle_ = groupHeading("批注列表");
     listHeading->addWidget(listTitle_);
     listHeading->addStretch();
-    leaveTrash_ = button("返回批注", listHeading);
-    leaveTrash_->setObjectName("leaveTrash");
-    leaveTrash_->hide();
-    connect(leaveTrash_, &QPushButton::clicked, this, &Sidebar::changeTrashView);
+    trashToggle_ = button("回收站", listHeading);
+    trashToggle_->setObjectName("trashToggle");
+    connect(trashToggle_, &QPushButton::clicked, this, &Sidebar::changeTrashView);
+    restoreSelected_ = button("还原", listHeading);
+    restoreSelected_->setObjectName("restoreSelected");
+    restoreSelected_->hide();
+    connect(restoreSelected_, &QPushButton::clicked, this,
+            [this] { guard([this] { changeNotes(true); }); });
     searchToggle_ = button("查找", listHeading);
     searchToggle_->setObjectName("findNote");
     searchToggle_->setCheckable(true);
@@ -561,7 +584,7 @@ void Sidebar::buildUi() {
     list_->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
     list_->setAccessibleName("批注列表");
     list_->setSelectionMode(QAbstractItemView::ExtendedSelection);
-    list_->setToolTip("按住 Ctrl 可逐条点选，按住 Shift 可选择连续批注");
+    list_->setToolTip("右键查看操作 · Delete 移入回收站 · Ctrl 多选 · Shift 连选");
     list_->setMinimumHeight(95);
     auto* emptyLayout = new QVBoxLayout(list_->viewport());
     emptyLayout->setContentsMargins(8, 0, 8, 0);
@@ -632,7 +655,8 @@ void Sidebar::buildUi() {
                 transcribe(true);
         });
     });
-    menu_->addAction("全文档转写选项…", this, [this] { guard([this] { transcribe(true, true); }); });
+    auto* options =
+        menu_->addAction("全文档转写选项…", this, [this] { guard([this] { transcribe(true, true); }); });
     connect(locateButton_, &QPushButton::clicked, this, run(&Sidebar::goTo));
     bounds->addWidget(groupHeading("原始转写"));
     auto* area = new QScrollArea;
@@ -695,15 +719,21 @@ void Sidebar::buildUi() {
     status_->setObjectName("status");
     status_->setMaximumHeight(48);
     bounds->addWidget(status_);
-    menu_->addAction("取消后台任务", this, [this] { cancelBackground(); });
-    menu_->addAction("读取当前选区", this, [this] { requestSelection(); });
-    menu_->addAction("收起贴边栏", this, [this] {
-        if (follower_)
-            follower_->fold();
+    auto* cancel = menu_->addAction("取消后台任务", this, [this] { cancelBackground(); });
+    auto* read = menu_->addAction("读取当前选区", this, [this] { requestSelection(); });
+    auto* align = menu_->addAction("恢复自动贴边", this, [this] { follower_->resetPosition(); });
+    connect(menu_, &QMenu::aboutToShow, this, [this, options, cancel, read, align] {
+        options->setVisible(!trash_ && !working_ && list_->count() > 0);
+        cancel->setVisible(working_ || playback_->preparing());
+        read->setVisible(host_ && !trash_);
+        align->setVisible(host_ != nullptr);
     });
-    menu_->addAction("恢复自动贴边", this, [this] { follower_->resetPosition(); });
-    menu_->addSeparator();
-    copyTranscript_ = menu_->addAction("原稿复制到修订稿", this, [this] {
+    noteMenu_ = new QMenu(this);
+    noteMenu_->setObjectName("noteMenu");
+    auto* playNote = noteMenu_->addAction("回听", play_, &QPushButton::click);
+    auto* locate = noteMenu_->addAction("定位原文", locateButton_, &QPushButton::click);
+    auto* transcribeNotes = noteMenu_->addAction("转文字", asr_, &QPushButton::click);
+    copyTranscript_ = noteMenu_->addAction("原稿复制到修订稿", this, [this] {
         auto n = current();
         if (!n || n->raw.isEmpty() || trash_)
             return;
@@ -719,15 +749,15 @@ void Sidebar::buildUi() {
     connect(copy, &QPushButton::clicked, copyTranscript_, &QAction::trigger);
     connect(copyTranscript_, &QAction::changed, copy,
             [copy, this] { copy->setEnabled(copyTranscript_->isEnabled()); });
-    menu_->addAction("查看历次转写", this, [this] {
+    auto* history = noteMenu_->addAction("查看历次转写", this, [this] {
         if (auto n = current()) {
             auto history = db_.transcriptHistory(n->id);
             QMessageBox::information(this, "机器原稿记录",
                                      history.isEmpty() ? "尚未转写" : history.join("\n\n"));
         }
     });
-    auto* rebind = menu_->addAction("重新绑定当前选区", this, run(&Sidebar::rebind));
-    menu_->addAction("在编辑器中查看候选位置…", this, [this] {
+    auto* rebind = noteMenu_->addAction("重新绑定当前选区", this, run(&Sidebar::rebind));
+    auto* candidate = noteMenu_->addAction("在编辑器中查看候选位置…", this, [this] {
         auto n = current();
         if (!n || n->token.isEmpty() || !host_ || !checkSource()) {
             status("此记录仅保留创建时的位置");
@@ -747,22 +777,36 @@ void Sidebar::buildUi() {
         status(voice::revealCandidate(host_, original) ? "已显示候选位置，请核对原文"
                                                        : "候选位置已失效");
     });
+    noteMenu_->addSeparator();
     auto* remove =
-        menu_->addAction("删除这条批注", this, [this] { guard([this] { changeNote(false); }); });
-    menu_->addAction("查看／离开回收站", this, &Sidebar::changeTrashView);
-    auto* restore =
-        menu_->addAction("还原这条批注", this, [this] { guard([this] { changeNote(true); }); });
-    connect(menu_, &QMenu::aboutToShow, this, [this, remove, restore, rebind] {
+        noteMenu_->addAction("删除这条批注", this, [this] { guard([this] { changeNotes(false); }); });
+    remove->setObjectName("deleteNotes");
+    auto* restore = noteMenu_->addAction("还原", restoreSelected_, &QPushButton::click);
+    restore->setObjectName("restoreNotes");
+    connect(noteMenu_, &QMenu::aboutToShow, this, [=, this] {
         const auto n = current();
-        rebind->setVisible(!trash_ && host_ && n && n->kind == "clip" && n->end >= 0 &&
-                           list_->selectedItems().size() == 1);
+        const auto items = list_->selectedItems();
+        const bool one = n && items.size() == 1;
+        const bool clip = one && n->kind == "clip" && n->end >= 0;
+        playNote->setVisible(one && play_->isEnabled());
+        playNote->setText(play_->text());
+        locate->setVisible(clip);
+        transcribeNotes->setVisible(asr_->isEnabled());
+        transcribeNotes->setText(asr_->text());
+        history->setVisible(one && !n->raw.isNull());
+        rebind->setVisible(!trash_ && clip && host_ && n->id != stoppedClip_);
+        candidate->setVisible(!trash_ && clip && host_ && n->token.startsWith("vsc."));
         remove->setVisible(!trash_);
+        remove->setText(one ? "删除这条批注\tDelete"
+                            : QString("删除所选 %1 条批注\tDelete").arg(items.size()));
+        remove->setEnabled(!items.isEmpty() &&
+                           std::all_of(items.begin(), items.end(), [this](auto* row) {
+                               const auto id = row->data(Qt::UserRole).toString();
+                               return id != stoppedClip_ && notes_.value(id).end >= 0;
+                           }));
         restore->setVisible(trash_);
-        remove->setEnabled(n && n->end >= 0 && list_->selectedItems().size() == 1);
-        restore->setEnabled(n && list_->selectedItems().size() == 1);
+        restore->setText(one ? "还原这条批注" : QString("还原所选 %1 条批注").arg(items.size()));
     });
-    menu_->addSeparator();
-    menu_->addAction("退出语音批注", this, &QWidget::close);
     rail_ = new QWidget;
     rail_->setObjectName("readingToolbar");
     auto* railLayout = new QVBoxLayout(rail_);
@@ -842,6 +886,9 @@ void Sidebar::buildShortcuts() {
     shortcut(search_, QKeySequence(Qt::Key_Escape), [this] { showSearch(false); }, Qt::WidgetShortcut);
     shortcut(
         correction_, QKeySequence(Qt::Key_Escape), [this] { list_->setFocus(); }, Qt::WidgetShortcut);
+    shortcut(
+        list_, QKeySequence(Qt::Key_Delete), [this] { guard([this] { changeNotes(false); }); },
+        Qt::WidgetShortcut);
     shortcut(
         list_, QKeySequence(Qt::Key_Escape),
         [this] {
@@ -934,14 +981,15 @@ void Sidebar::applyTheme() {
         QPushButton:pressed, QToolButton:pressed { background:%5 }
         QToolButton::menu-indicator { image:none;width:0px }
         QPushButton#openSettings,QPushButton#openGuide,QPushButton#foldToolbar,
-        QPushButton#findNote,QPushButton#missingOnly,QPushButton#leaveTrash,
+        QPushButton#findNote,QPushButton#missingOnly,QPushButton#trashToggle,QPushButton#restoreSelected,
         QPushButton#copyDraft,QPushButton#transcribeAll,QPushButton#resumeDocument {
             padding:3px 5px;color:%2;background:transparent;border:1px solid transparent;font-size:12px
         }
         QPushButton#copyDraft, QPushButton#transcribeAll, QPushButton#resumeDocument,
-        QPushButton#leaveTrash { color:%6;font-weight:600 }
+        QPushButton#restoreSelected { color:%6;font-weight:600 }
         QPushButton#openSettings:hover,QPushButton#openGuide:hover,QPushButton#foldToolbar:hover,
-        QPushButton#findNote:hover,QPushButton#missingOnly:hover,QPushButton#leaveTrash:hover,
+        QPushButton#findNote:hover,QPushButton#missingOnly:hover,QPushButton#trashToggle:hover,
+        QPushButton#restoreSelected:hover,
         QPushButton#copyDraft:hover,QPushButton#transcribeAll:hover,QPushButton#resumeDocument:hover,
         QPushButton#findNote:checked,QPushButton#missingOnly:checked { background:%5;color:%6 }
         QPushButton[windowClose=true] {font:20px 'Segoe UI';border:0;background:transparent;padding:0;color:%2}
@@ -966,6 +1014,11 @@ void Sidebar::applyTheme() {
         QListWidget,QTextEdit,QScrollArea { background:%3;border:1px solid %4;border-radius:8px;padding:4px }
         QScrollArea#transcriptPane QLabel { background:%3 }
         QScrollArea#sidebarScroll { background:transparent;border:0;padding:0 }
+        QMenu#moreMenu, QMenu#noteMenu { background:%3; border:1px solid %4; padding:4px }
+        QMenu::item { padding:6px 18px 6px 12px; border-radius:5px }
+        QMenu::item:selected { background:%5; color:%6 }
+        QMenu::item:disabled { color:%2 }
+        QMenu::separator { height:1px; background:%4; margin:4px 8px }
         QPushButton:focus,QToolButton:focus,QLineEdit:focus,QTextEdit:focus,QListWidget:focus { border-color:%6 }
         QSlider#playbackProgress::groove:horizontal { height:4px;background:%4;border-radius:2px }
         QSlider#playbackProgress::sub-page:horizontal { background:%6;border-radius:2px }
@@ -1721,6 +1774,7 @@ void Sidebar::updateRow(QListWidgetItem* item, const Note& note) {
 void Sidebar::changeTrashView() {
     trash_ = !trash_;
     refresh();
+    list_->setFocus();
 }
 void Sidebar::showSearch(bool show) {
     searchToggle_->setChecked(show);
@@ -1769,6 +1823,7 @@ void Sidebar::filterNotes() {
         display();
 }
 void Sidebar::refresh(const QString& prefer) {
+    noteMenu_->close();
     editingView_ = true;
     if (listIdentity_ != documentId_ || listDocument_ != document_ || listTrash_ != trash_ ||
         (!prefer.isEmpty() && !recording_.isEmpty())) {
@@ -1783,7 +1838,8 @@ void Sidebar::refresh(const QString& prefer) {
     }
     asrAll_->setVisible(!trash_ || batch_.has_value());
     missingOnly_->setVisible(!trash_);
-    leaveTrash_->setVisible(trash_);
+    trashToggle_->setText(trash_ ? "返回批注" : "回收站");
+    restoreSelected_->setVisible(trash_);
     auto old = prefer.isEmpty() ? selected_ : prefer;
     QSet<QString> selection;
     if (prefer.isEmpty())
@@ -1840,8 +1896,10 @@ void Sidebar::display() {
     auto n = current();
     const auto id = n ? n->id : QString();
     const auto chosen = list_->selectedItems().size();
-    listTitle_->setText(chosen > 1 ? QString("已选 %1 条").arg(chosen)
-                                   : QString("批注列表  %1").arg(visibleCount_));
+    listTitle_->setText(
+        chosen > 1 ? QString("已选 %1 条").arg(chosen)
+                   : (trash_ ? QString("回收站  %1") : QString("批注列表  %1")).arg(visibleCount_));
+    restoreSelected_->setEnabled(trash_ && chosen > 0);
     quote_->setVisible(n && (n->kind == "clip" || n->interrupted));
     quote_->setToolTip(n ? Qt::convertFromPlainText(n->quote.left(800)) : QString());
     if (selected_ != id && playback_->active()) {
@@ -1871,7 +1929,9 @@ void Sidebar::display() {
     selected_ = id;
     updateSaveState();
     correction_->setEnabled(n.has_value() && !trash_);
-    copyTranscript_->setEnabled(n && !n->raw.isEmpty() && !trash_);
+    const bool canCopy = chosen == 1 && n && !n->raw.isEmpty() && !trash_;
+    copyTranscript_->setVisible(canCopy);
+    copyTranscript_->setEnabled(canCopy);
     locateButton_->setEnabled(n && n->kind == "clip");
     exportButton_->setEnabled(
         !working_ && !trash_ && std::any_of(notes_.cbegin(), notes_.cend(), [this](const Note& note) {
@@ -2219,13 +2279,38 @@ void Sidebar::play() {
     play_->setText("取消回听");
     status("正在准备回听…", true);
 }
-void Sidebar::changeNote(bool restore) {
-    auto n = current();
-    if (!n || n->end < 0)
+void Sidebar::changeNotes(bool restore) {
+    if (restore != trash_)
         return;
-    db_.trash(n->id, !restore);
-    refresh();
-    status(restore ? "批注已还原" : "批注已移入回收站");
+    QStringList ids;
+    QString before, after;
+    for (int row = 0; row < list_->count(); ++row) {
+        auto* item = list_->item(row);
+        if (item->isHidden())
+            continue;
+        const auto id = item->data(Qt::UserRole).toString();
+        if (item->isSelected()) {
+            if (id == stoppedClip_ || notes_.value(id).end < 0) {
+                status("请先结束录音，等批注保存后再删除");
+                return;
+            }
+            ids << id;
+        } else if (ids.isEmpty())
+            before = id;
+        else if (after.isEmpty())
+            after = id;
+    }
+    if (ids.isEmpty())
+        return;
+    db_.trash(ids, !restore);
+    if (restore && ids.size() == list_->count()) {
+        trash_ = false;
+        refresh(ids.front());
+    } else
+        refresh(after.isEmpty() ? before : after);
+    list_->setFocus();
+    status(restore ? QString("已还原 %1 条批注").arg(ids.size())
+                   : QString("已删除 %1 条批注，可在「回收站」还原").arg(ids.size()));
 }
 void Sidebar::goTo() {
     auto n = current();

@@ -91,7 +91,7 @@ class Sidebar : public QWidget {
     QHash<QString, QString> unsaved_;
     QPushButton* retryDrafts_;
     QLineEdit* search_;
-    QPushButton *searchToggle_, *missingOnly_, *leaveTrash_;
+    QPushButton *searchToggle_, *missingOnly_, *trashToggle_, *restoreSelected_;
     QLabel *listTitle_, *saveHint_;
     QString listDocument_, listIdentity_;
     bool listTrash_ = false;
@@ -103,7 +103,7 @@ class Sidebar : public QWidget {
     QPushButton* bindEmpty_;
     QWidget* details_;
     QSystemTrayIcon* tray_;
-    QMenu* menu_;
+    QMenu *menu_, *noteMenu_;
     QSettings settings_;
     QPointer<SettingsDialog> settingsPanel_;
     int shortcutId_ = 1;
@@ -165,7 +165,7 @@ class Sidebar : public QWidget {
     void cancelBackground();
     void play();
     void stopPlayback();
-    void changeNote(bool restore);
+    void changeNotes(bool restore);
     void startInput(const QString& id);
     QString registerShortcut(unsigned mods, unsigned key);
     void settingsStatus(const QString& message);

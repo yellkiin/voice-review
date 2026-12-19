@@ -1,9 +1,13 @@
 #include "app/sidebar.hpp"
 #include <QApplication>
 #include <QComboBox>
+#include <QContextMenuEvent>
 #include <QFile>
 #include <QLineEdit>
 #include <QListWidget>
+#include <QMenu>
+#include <QSignalSpy>
+#include <QMouseEvent>
 #include <QPushButton>
 #include <QTemporaryDir>
 #include <QTest>
@@ -46,6 +50,89 @@ int main(int argc, char** argv) {
         auto* missing = panel.findChild<QPushButton*>("missingOnly");
         auto* editor = panel.findChild<QTextEdit*>();
         check(list && search && missing && editor, "missing search / filter controls");
+        if (app.arguments().contains("--note-actions")) {
+            auto choose = [&](int row) {
+                list->setCurrentRow(row, QItemSelectionModel::ClearAndSelect);
+                list->setFocus();
+            };
+            auto rightClick = [&](int row) {
+                list->scrollToItem(list->item(row));
+                auto* view = list->viewport();
+                auto pos = list->visualItemRect(list->item(row)).center();
+                QTest::mouseClick(view, Qt::RightButton, Qt::NoModifier, pos);
+                QContextMenuEvent event(QContextMenuEvent::Mouse, pos, view->mapToGlobal(pos));
+                if (!QApplication::activePopupWidget())
+                    QApplication::sendEvent(view, &event);
+                QApplication::processEvents();
+                auto* menu = qobject_cast<QMenu*>(QApplication::activePopupWidget());
+                check(menu && menu->objectName() == "noteMenu", "missing right-click menu");
+                return menu;
+            };
+            auto clickAction = [&](QMenu* menu, QAction* action) {
+                const auto center = menu->actionGeometry(action).center();
+                check(menu->actionAt(center) == action, "context action not hit-testable");
+                QSignalSpy clicked(action, &QAction::triggered);
+                // A real mouse travels away from the initial context click before pressing.
+                for (int i = 0; i < 12; ++i) {
+                    const QPoint p = center + QPoint(2 * (i - 11), 0);
+                    QMouseEvent motion(QEvent::MouseMove, p, menu->mapToGlobal(p), Qt::NoButton,
+                                       Qt::NoButton, Qt::NoModifier);
+                    QApplication::sendEvent(menu, &motion);
+                }
+                QTest::mouseClick(menu, Qt::LeftButton, Qt::NoModifier, center);
+                QApplication::processEvents();
+                check(!menu->isVisible(), "click did not dismiss note menu");
+                check(clicked.count() == 1, "mouse click did not trigger the menu action");
+            };
+            choose(1);
+            QTest::keyClick(list, Qt::Key_Backspace);
+            check(list->count() == 3, "Backspace deleted a note");
+            QTest::keyClick(list, Qt::Key_Delete);
+            check(list->count() == 2 && db.items(file, true).value(0).id == first &&
+                      list->currentItem()->data(Qt::UserRole) == next,
+                  "Delete did not recycle the selected note and focus its neighbor");
+            auto* bin = panel.findChild<QPushButton*>("trashToggle");
+            check(bin && bin->isVisible(), "recycle bin missing from list header");
+            bin->click();
+            list->setFocus();
+            QTest::keyClick(list, Qt::Key_Delete);
+            check(list->count() == 1, "Delete removed an item from the recycle bin");
+            auto* menu = rightClick(0);
+            auto* restore = menu->findChild<QAction*>("restoreNotes");
+            check(restore && restore->isVisible() && restore->isEnabled(), "restore unavailable");
+            clickAction(menu, restore);
+            check(db.items(file).at(1).correction == "重写这个循环" &&
+                      db.items(file).at(1).raw == "MATLAB 验证",
+                  "restore lost revision or transcript");
+            if (list->count() == 0)
+                bin->click();
+            choose(0);
+            menu = rightClick(1);
+            auto* remove = menu->findChild<QAction*>("deleteNotes");
+            check(remove && remove->isEnabled() && list->currentRow() == 1, "wrong right-click target");
+            clickAction(menu, remove);
+            check(db.items(file, true).value(0).id == first, "context menu recycled another row");
+            choose(0);
+            list->item(1)->setSelected(true);
+            menu = rightClick(0);
+            check(list->selectedItems().size() == 2, "right-click lost multi-selection");
+            clickAction(menu, remove);
+            check(db.items(file, true).size() == 3 && list->count() == 0, "multi-delete failed");
+            bin->click();
+            list->selectAll();
+            auto* restoreSelected = panel.findChild<QPushButton*>("restoreSelected");
+            check(restoreSelected && restoreSelected->isVisible(), "missing restore button");
+            restoreSelected->click();
+            check(db.items(file).size() == 3, "multi-restore failed");
+            choose(1);
+            editor->setFocus();
+            editor->moveCursor(QTextCursor::Start);
+            QTest::keyClick(editor, Qt::Key_Delete);
+            check(editor->toPlainText() == "写这个循环" && list->count() == 3,
+                  "Delete in the text editor recycled the comment");
+            std::puts("PASS Delete, Backspace unchanged, context targets, recycle and multi-restore");
+            return 0;
+        }
         list->setFocus();
         QTest::keyClick(list, Qt::Key_F, Qt::ControlModifier);
         check(search->hasFocus(), "Ctrl+F must focus the matching document search");

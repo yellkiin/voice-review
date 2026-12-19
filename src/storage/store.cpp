@@ -303,8 +303,19 @@ QList<Note> Store::groupItems(const QString& doc, const QString& fileId, bool tr
     }
     return out;
 }
-void Store::trash(const QString& n, bool remove) {
-    sql("UPDATE note SET trashed=? WHERE id=?", {remove, n});
+void Store::trash(const QStringList& ids, bool remove) {
+    sql("BEGIN IMMEDIATE");
+    try {
+        for (const auto& id : ids) {
+            auto result = sql("UPDATE note SET trashed=? WHERE id=? AND last IS NOT NULL AND trashed<>?",
+                              {remove, id, remove});
+            require(result.numRowsAffected() == 1, "批注状态已变化，请重新选择");
+        }
+        sql("COMMIT");
+    } catch (...) {
+        sql("ROLLBACK");
+        throw;
+    }
 }
 void Store::correct(const QString& n, const QString& value) {
     sql("UPDATE note SET correction=? WHERE id=?", {value.isNull() ? QStringLiteral("") : value, n});

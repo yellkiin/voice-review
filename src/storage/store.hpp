@@ -44,7 +44,10 @@ class Store {
     void correct(const QString& id, const QString& value);
     std::optional<Note> transcriptionTarget(const QString& id) const;
     bool addTranscript(const QString& id, const QString& value, const QString& provider);
-    void trash(const QString& id, bool remove);
+    void trash(const QStringList& ids, bool remove);
+    void trash(const QString& id, bool remove) {
+        trash(QStringList{id}, remove);
+    }
     void rebind(const QString& id, const QString& location, const QString& quote, const QString& token,
                 const QString& host);
     void markSourceDeleted(const QString& id);

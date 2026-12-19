@@ -121,11 +121,6 @@ QList<CaptureMark> captureMarks(FPDF_DOCUMENT doc) {
 QString candidateKey(const CaptureMark& mark) {
     return geometryKey({{mark.page, mark.quads}}) + '|' + mark.text;
 }
-QString compactPdfText(QString text) {
-    text = text.normalized(QString::NormalizationForm_KC);
-    text.removeIf([](QChar c) { return c.isSpace() || c.unicode() == 0x00ad; });
-    return text;
-}
 QString originalExcerpt(const QString& source, const QString& working, const Quads& quads,
                         const QString& selected) {
     Document original(source, false), mirror(working, false);
@@ -180,9 +175,12 @@ QString originalExcerpt(const QString& source, const QString& working, const Qua
             lines.append(text);
         }
     }
-    auto text = lines.join('\n').trimmed();
-    if (!selected.trimmed().isEmpty() && compactPdfText(text) != compactPdfText(selected))
-        throw std::runtime_error("SumatraPDF 与原文的选区文字不一致，可用兼容阅读器框选。");
+    // Source and mirror were checked at the same quads with the same engine above.
+    // Sumatra reads a selection in glyph order. PDFium's bounding boxes can instead
+    // duplicate or reorder superscripts and subscripts covered by adjacent quads.
+    auto text = selected.trimmed();
+    if (text.isEmpty())
+        text = lines.join('\n').trimmed();
     return text.isEmpty() ? QStringLiteral("框选区域") : text;
 }
 struct PdfWriter : FPDF_FILEWRITE {
@@ -439,7 +437,7 @@ HWND SumatraReview::window() const {
         reinterpret_cast<LPARAM>(&found));
     return found.second;
 }
-bool SumatraReview::present(HWND frame, HWND sidebar) const {
+bool SumatraReview::present(HWND frame, HWND sidebar, bool maximize) const {
     if (!owns(frame))
         return false;
     if (IsIconic(frame))
@@ -472,6 +470,8 @@ bool SumatraReview::present(HWND frame, HWND sidebar) const {
         if (!SetWindowPos(frame, HWND_TOP, x, y, width, height, SWP_NOACTIVATE | SWP_NOOWNERZORDER))
             return false;
     }
+    if (maximize && !IsZoomed(frame))
+        ShowWindow(frame, SW_MAXIMIZE);
     if (GetForegroundWindow() != frame)
         SetForegroundWindow(frame);
     return IsWindowVisible(frame) && !IsIconic(frame);
@@ -498,7 +498,7 @@ void SumatraReview::open(const QList<voice::Selection>& notes) {
     QProcess launch;
     launch.setProgram(executable());
     launch.setArguments({"-appdata", QDir::toNativeSeparators(d.profile), "-new-window", "-view",
-                         "continuous", QDir::toNativeSeparators(d.mirror)});
+                         "continuous", "-zoom", "fit width", QDir::toNativeSeparators(d.mirror)});
     launch.setStandardOutputFile(QProcess::nullDevice());
     launch.setStandardErrorFile(QProcess::nullDevice());
     if (!launch.startDetached())

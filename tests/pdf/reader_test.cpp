@@ -268,11 +268,12 @@ void nativeOpen(const QString& path, const QString& project) {
     require(clip->isEnabled(), "exact background reader missed because it lacked focus");
     panel.openFile(path);
     spin(300);
-    require(!IsIconic(reader) && reader == review.window(), "reopening did not restore same PDF");
+    require(IsZoomed(reader) && reader == review.window(), "opening did not maximize the same PDF");
     MONITORINFO display{sizeof(display)};
     GetMonitorInfoW(MonitorFromWindow(reader, MONITOR_DEFAULTTONEAREST), &display);
     auto work = display.rcWork;
     const auto stranded = [&] {
+        ShowWindow(reader, SW_RESTORE);
         SetWindowPos(reader, nullptr, work.right - 9, work.top, 788, work.bottom - work.top,
                      SWP_NOZORDER | SWP_NOACTIVATE);
         spin(100);
@@ -304,10 +305,10 @@ void nativeOpen(const QString& path, const QString& project) {
     spin(100);
     RECT before{}, after{};
     GetWindowRect(reader, &before);
-    panel.openFile(path);
+    showReader->click();
     spin(100);
     GetWindowRect(reader, &after);
-    require(EqualRect(&before, &after), "normal reader placement should be preserved");
+    require(EqualRect(&before, &after), "Show PDF changed the user's resized window");
     auto closeReader = [&] {
         auto w = review.window();
         require(w, "native reader vanished before close");

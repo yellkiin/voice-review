@@ -16,11 +16,29 @@ import win32con
 import win32gui
 
 
-def exercise(driver, root):
+def equation_page(page):
+    # Overlapping x ranges for the raised A and the lowered i reproduce PDF readers
+    # returning different linearizations of the same rectangular text selection.
+    for y in (56, 112):
+        page.draw_rect((40, y - 11, 50, y - 1), fill=(0.95, 0.05, 0.65), color=None)
+        if y == 112:
+            page.insert_text((60, y), "计算", fontsize=13, fontname="china-s")
+        page.insert_text((90, y), "T", fontsize=14)
+        page.insert_text((99, y - 6), "A", fontsize=9)
+        page.insert_text((99, y + 3), "i", fontsize=9)
+        page.insert_text((109, y), "= 2", fontsize=14)
+        if y == 112:
+            page.insert_text((135, y), "的值", fontsize=13, fontname="china-s")
+
+
+def exercise(driver, root, formula_only):
     source = root / "重复测试.pdf"
     with pymupdf.open() as doc:
-        for number in range(6):
+        for number in range(1 if formula_only else 6):
             page = doc.new_page(width=400, height=600)
+            if formula_only:
+                equation_page(page)
+                continue
             for index,y in enumerate((72, 250)):
                 # The coloured swatch locates the text baseline in the actual reader.
                 page.draw_rect((40,y-11,50,y-1), fill=(0.95,0.05,0.65), color=None)
@@ -87,6 +105,36 @@ def exercise(driver, root):
                 time.sleep(.1)
             raise AssertionError(("fixture reference points not stable", last,
                                   win32gui.GetWindowRect(hwnd), win32gui.GetWindowRect(canvas)))
+        if formula_only:
+            for idx in range(2):
+                x, y, width = stable_swatches()[idx]
+                def point(offset):
+                    return win32api.MAKELONG(x + round(offset * width / 10), y)
+                left, right = (52, 91) if idx == 0 else (22, 125)
+                win32gui.SendMessage(canvas, win32con.WM_LBUTTONDOWN, win32con.MK_LBUTTON, point(left))
+                for offset in range(left + 4, right, 4):
+                    win32gui.SendMessage(canvas, win32con.WM_MOUSEMOVE, win32con.MK_LBUTTON, point(offset))
+                win32gui.SendMessage(canvas, win32con.WM_MOUSEMOVE, win32con.MK_LBUTTON, point(right))
+                win32gui.SendMessage(canvas, win32con.WM_LBUTTONUP, 0, point(right))
+                time.sleep(.15)
+                reply = call("capture")
+                assert reply.startswith("{"), (idx, x, y, width, reply)
+                note = json.loads(reply)
+                assert all(c in note["quote"] for c in "TAi=2"), note["quote"]
+                if idx:
+                    assert "计算" in note["quote"] and "的值" in note["quote"]
+                with pymupdf.open(note["working"]) as checked:
+                    page = checked[0]
+                    annotations = list(page.annots())
+                    assert len(annotations) == idx + 1
+                    assert all(a.type[0] == 8 for a in annotations)
+                    assert any(a.rect.y0 < (56, 112)[idx] < a.rect.y1 for a in annotations)
+            assert original == hashlib.sha256(source.read_bytes()).digest()
+            print("PASS raised and lowered formula glyphs, mixed Chinese sentence and two exact highlights")
+            return
+        # Pin the duplicate-location fixture to its own zoom independent of startup preferences.
+        path = next((root / "library/pdf-review").glob("*/*.pdf"))
+        dde(f'[SetView("{path}","continuous",100)]')
         rows=stable_swatches()
         def select(index):
             x,y,width=stable_swatches(index + 1)[index]
@@ -171,7 +219,8 @@ def exercise(driver, root):
 if __name__=="__main__":
     parser=argparse.ArgumentParser()
     parser.add_argument("driver",type=Path)
+    parser.add_argument("--formula-only", action="store_true")
     args=parser.parse_args()
     ctypes.windll.user32.SetThreadDpiAwarenessContext(ctypes.c_void_p(-4))
     with tempfile.TemporaryDirectory(prefix="VoiceReview-Sumatra-") as folder:
-        exercise(args.driver.resolve(),Path(folder))
+        exercise(args.driver.resolve(),Path(folder),args.formula_only)

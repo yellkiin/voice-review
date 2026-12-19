@@ -131,7 +131,7 @@ class Sidebar : public QWidget {
     void status(QString, bool playback = false);
     void display();
     void bind(HWND);
-    bool showSumatra(HWND reader);
+    bool showSumatra(HWND reader, bool maximize = false);
     std::function<std::optional<voice::Selection>()> selectionReader(HWND, bool identifyDocument,
                                                                      bool forClip);
     void syncHighlights();

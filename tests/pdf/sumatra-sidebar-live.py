@@ -133,7 +133,7 @@ def synthetic_pdf(source):
         doc.set_metadata({"title": "Research report - A [rev. 2]"})
         for index in range(3):
             page = doc.new_page(width=400, height=600)
-            for y in (72, 250):
+            for y in (62, 126):
                 page.draw_rect((40, y - 11, 50, y - 1), fill=(0.95, 0.05, 0.65), color=None)
                 page.insert_text((59, y), "repeat", fontsize=14)
             if index == 0:
@@ -237,7 +237,7 @@ def check_open(reader, panel):
     print("PASS reader came to foreground with visible canvas:", win32gui.GetWindowRect(reader))
 
 
-def run(application, directory, window_only, stale_position):
+def run(application, directory, window_only, stale_position, startup_only=False):
     source, project = directory / "同页重复.pdf", directory / "review"
     db = project / "review.sqlite3"
     synthetic_pdf(source)
@@ -262,6 +262,12 @@ def run(application, directory, window_only, stale_position):
                                                   and ctypes.windll.user32.GetPropW(
                                                       ctypes.c_void_p(h), "VoiceReview.Sidebar.Window")))
             wait_for(lambda: win32gui.IsWindowVisible(panel))
+            misplaced = False
+            if startup_only:
+                work = win32api.GetMonitorInfo(win32api.MonitorFromWindow(panel))["Work"]
+                bounds = win32gui.GetWindowRect(panel)
+                misplaced = not (0 <= work[2] - bounds[2] <= 32 and 0 <= bounds[1] - work[1] <= 32)
+                print("Startup panel:", bounds, "work area:", work)
             if window_only:
                 pick_pdf(panel, app.pid, source)
             mirror = wait_for(lambda: next(project.glob("pdf-review/*/*.pdf"), None))
@@ -270,6 +276,20 @@ def run(application, directory, window_only, stale_position):
             wait_for(lambda: win32gui.FindWindowEx(reader, 0, "SUMATRA_PDF_CANVAS", None))
             if window_only:
                 check_open(reader, panel)
+                if startup_only:
+                    maximized = win32gui.GetWindowPlacement(reader)[1] == win32con.SW_SHOWMAXIMIZED
+                    assert not misplaced and maximized, ("top right", not misplaced, "maximized", maximized)
+                    canvas = win32gui.FindWindowEx(reader, 0, "SUMATRA_PDF_CANVAS", None)
+                    def fit_width():
+                        left, top = win32gui.ClientToScreen(canvas, (0, 0))
+                        _, _, width, height = win32gui.GetClientRect(canvas)
+                        img = np.asarray(ImageGrab.grab((left, top, left + width // 2, top + height)))
+                        mask = (img[:, :, 0] > 225) & (img[:, :, 1] < 45) & (img[:, :, 2] > 140) & (img[:, :, 2] < 195)
+                        # A ten-point witness spans 1/40 of this fixture's paper width.
+                        return .9 <= mask.sum(axis=1).max() * 40 / width <= 1.1
+                    wait_for(fit_width, 4)
+                    print("PASS top-right startup panel, automatically maximized PDF and fit width")
+                    return
                 select_second(reader)
                 control(panel, "ready")
                 win32gui.ShowWindow(reader, win32con.SW_MAXIMIZE)
@@ -340,7 +360,9 @@ if __name__ == "__main__":
     parser.add_argument("application", type=Path)
     parser.add_argument("--window-only", action="store_true", help="Exercise the file picker without recording")
     parser.add_argument("--lost-monitor", action="store_true", help="Start with only nine pixels on screen")
+    parser.add_argument("--startup-only", action="store_true", help="Check startup position and PDF maximization")
     args = parser.parse_args()
     ctypes.windll.user32.SetThreadDpiAwarenessContext(ctypes.c_void_p(-4))
     with tempfile.TemporaryDirectory(prefix="VoiceReview-Sumatra-Sidebar-") as name:
-        run(args.application.resolve(), Path(name), args.window_only or args.lost_monitor, args.lost_monitor)
+        run(args.application.resolve(), Path(name), args.window_only or args.lost_monitor or args.startup_only,
+            args.lost_monitor, args.startup_only)

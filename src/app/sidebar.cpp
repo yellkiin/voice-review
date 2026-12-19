@@ -106,7 +106,11 @@ Sidebar::Sidebar(QString project) : db_(project), jobs_(this, project) {
     setWindowTitle("语音批注");
     setWindowFlags(Qt::Tool | Qt::WindowStaysOnTopHint | Qt::FramelessWindowHint);
     setAttribute(Qt::WA_ShowWithoutActivating);
-    resize(366, 688);
+    auto* screen = QGuiApplication::screenAt(QCursor::pos());
+    const auto work = (screen ? screen : QGuiApplication::primaryScreen())->availableGeometry();
+    constexpr int inset = 8;
+    resize(366, qMin(688, work.height() - 2 * inset));
+    move(qMax(work.left(), work.right() + 1 - width() - inset), work.top() + inset);
     buildUi();
     qApp->installEventFilter(this);
     QFile::remove(db_.root() + "/tmp/playback.wav");
@@ -1014,7 +1018,7 @@ void Sidebar::openFile(const QString& file, bool compatibilityPdf) {
         documentId_ == Store::fileIdentity(p)) {
         // Re-enter the current native reader with its zoom, viewport and selection intact.
         show();
-        showSumatra(host_);
+        showSumatra(host_, true);
         return;
     }
     if (ext == "pdf" && !nativePdf) {
@@ -1053,7 +1057,7 @@ void Sidebar::openFile(const QString& file, bool compatibilityPdf) {
                 show();
             }
         });
-        pdf_->show();
+        pdf_->showMaximized();
         pdf_->raise();
         pdf_->activateWindow();
         bind(window);
@@ -1184,8 +1188,8 @@ void Sidebar::chooseWindow() {
         requestSelection();
     }
 }
-bool Sidebar::showSumatra(HWND reader) {
-    if (!sumatra_->present(reader, reinterpret_cast<HWND>(winId()))) {
+bool Sidebar::showSumatra(HWND reader, bool maximize) {
+    if (!sumatra_->present(reader, reinterpret_cast<HWND>(winId()), maximize)) {
         status("无法显示 SumatraPDF 窗口，请重新打开原文");
         return false;
     }
@@ -1218,7 +1222,7 @@ void Sidebar::foreground(HWND w) {
         if (!reader || !IsWindowVisible(reader) ||
             !FindWindowExW(reader, nullptr, L"SUMATRA_PDF_CANVAS", nullptr))
             return;
-        if (!hiddenToTray_ && !showSumatra(reader))
+        if (!hiddenToTray_ && !showSumatra(reader, true))
             return;
         const bool current =
             sumatra_->isSource(opening_) && Store::fileIdentity(opening_) == documentId_;

@@ -205,6 +205,7 @@ Sidebar::Sidebar(QString project) : db_(project), jobs_(this, project) {
     updateControls();
 }
 Sidebar::~Sidebar() {
+    disconnect(qApp, nullptr, this, nullptr);
     if (globalShortcut_)
         UnregisterHotKey(reinterpret_cast<HWND>(winId()), globalShortcutId);
     RemovePropW(reinterpret_cast<HWND>(winId()), sidebarWindowProperty);
@@ -947,7 +948,11 @@ void Sidebar::openFile(const QString& file, bool compatibilityPdf) {
                 follower_->align();
             }
         };
-        connect(pdf_, &QObject::destroyed, this, [this, window] {
+        connect(pdf_, &QObject::destroyed, this, [this, window, reader = pdf_.data()] {
+            if (pdf_ && pdf_.data() != reader)
+                return;
+            // QWidget can emit destroyed after the reader's PDF document has already gone.
+            pdf_.clear();
             if (host_ == window) {
                 closeSource();
                 show();

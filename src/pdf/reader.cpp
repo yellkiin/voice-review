@@ -717,6 +717,8 @@ bool PdfReader::reveal(const voice::Selection& anchor) {
     }
 }
 bool PdfReader::event(QEvent* event) {
+    if (event->type() == QEvent::DeferredDelete)
+        return QWidget::event(event);
     bool result = QWidget::event(event);
     switch (event->type()) {
     case QEvent::Move:

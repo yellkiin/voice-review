@@ -239,6 +239,12 @@ void closeSource(const QString& path, const QString& project) {
     require(!global->isEnabled() && !clip->isEnabled(), "closing PDF disables both recording actions");
     require(sidebar.findChild<QListWidget*>()->count() == 1,
             "saved notes stay accessible after closing PDF");
+    // QApplication also closes open document windows during normal event-loop shutdown.
+    QProcess process;
+    process.start(QCoreApplication::applicationDirPath() + "/VoiceReview.exe",
+                  {"--smoke", "--project", project + "-shutdown", path});
+    require(process.waitForFinished(10000) && process.exitStatus() == QProcess::NormalExit &&
+                process.exitCode() == 0, "closing a live PDF on application shutdown");
 }
 void pendingMicrophone(const QString& path, const QString& project) {
     // Keep real HWNDs for the sidebar, but leave the interactive desktop alone.

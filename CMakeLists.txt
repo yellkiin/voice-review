@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(VoiceReview VERSION 0.5.2 LANGUAGES CXX)
+project(VoiceReview VERSION 0.5.3 LANGUAGES CXX)
 option(VOICE_REVIEW_STORE_ONLY "Build and test the Qt and SQLite storage component alone" OFF)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)

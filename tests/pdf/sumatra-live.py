@@ -75,13 +75,21 @@ def exercise(driver, root):
                 xx=np.flatnonzero(mask[yy])
                 result.append((int(xx[0]),int(yy),int(xx[-1]-xx[0]+1)))
             return result
-        for _ in range(60):
-            if len(swatches())>=2:break
-            time.sleep(.1)
-        rows=swatches()
-        assert len(rows)>=2, ("fixture reference points not visible",rows)
+        def stable_swatches(required=2):
+            # A maximize or reload can briefly show the old page, a blank frame, then
+            # the new layout. Use the same two consecutive samples for aiming the click.
+            last = []
+            for _ in range(60):
+                current = swatches()
+                if len(current) >= required and current == last:
+                    return current
+                last = current
+                time.sleep(.1)
+            raise AssertionError(("fixture reference points not stable", last,
+                                  win32gui.GetWindowRect(hwnd), win32gui.GetWindowRect(canvas)))
+        rows=stable_swatches()
         def select(index):
-            x,y,width=swatches()[index]
+            x,y,width=stable_swatches(index + 1)[index]
             pt=win32api.MAKELONG(x+int(3.8*width),y)
             for msg,key in [(win32con.WM_LBUTTONDOWN,win32con.MK_LBUTTON),
                             (win32con.WM_LBUTTONUP,0),(win32con.WM_LBUTTONDBLCLK,win32con.MK_LBUTTON),
@@ -105,10 +113,14 @@ def exercise(driver, root):
         assert count()==3, count()
         select(0)
         dde("[CmdCreateAnnotUnderline]")
-        select(1)
-        refused=call("capture")
-        assert refused.startswith("error "),refused
-        assert call("hide")=="hidden" and count()==1
+        try:
+            select(1)
+            refused=call("capture")
+            assert refused.startswith("error "),refused
+        finally:
+            # Flush the fixture's manual underline even on failure to avoid a modal save prompt.
+            hidden = call("hide")
+        assert hidden=="hidden" and count()==1
         with pymupdf.open(mirror) as marked:
             assert sum(1 for a in marked[0].annots() if a.type[0]==9)==1,"lost manual underline"
         assert call("restore")=="restored" and count()==3
@@ -121,17 +133,21 @@ def exercise(driver, root):
         win32gui.ShowWindow(hwnd,win32con.SW_RESTORE)
         win32gui.SetWindowPos(hwnd,win32con.HWND_TOPMOST,80,80,840,430,0)
         dde(f'[SetView("{mirror}","continuous",225)]')
-        def marker_visible(second):
-            img=np.array(ImageGrab.grab(win32gui.GetWindowRect(canvas)))
-            b=img[:,:,2]
-            return bool(((img[:,:,0]<60)&(img[:,:,1]>150)&(b>190 if second else b<85)).sum()>40)
+        def markers():
+            # Compare both witnesses in a single frame, including during repaint.
+            img = np.asarray(ImageGrab.grab(win32gui.GetWindowRect(canvas)))
+            colored = (img[:, :, 0] < 60) & (img[:, :, 1] > 150)
+            blue = img[:, :, 2]
+            return bool((colored & (blue < 85)).sum() > 40), bool((colored & (blue > 190)).sum() > 40)
         for action,second in [("locate-first",True),("locate",False),("locate-first",True)]:
             assert call(action)=="located"
-            for _ in range(30):
-                if marker_visible(second) and not marker_visible(not second):break
+            expected = (not second, second)
+            for _ in range(60):
+                observed = markers()
+                if observed == expected:
+                    break
                 time.sleep(.05)
-            assert marker_visible(second) and not marker_visible(not second),(
-                action,second,marker_visible(True),marker_visible(False),swatches(),win32gui.GetWindowRect(canvas), saved)
+            assert observed == expected, (action, expected, observed, win32gui.GetWindowRect(canvas))
         # Simulate an external edit to page contents inside the project-owned review copy.
         # The native text still says "repeat"; the application must compare against the original page.
         with pymupdf.open(mirror) as changed:

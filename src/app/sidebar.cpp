@@ -443,8 +443,12 @@ void Sidebar::buildUi() {
     sourceHeader->addWidget(file_, 1);
     resumeDocument_ = button("重新打开原文", sourceHeader);
     resumeDocument_->setObjectName("resumeDocument");
-    connect(resumeDocument_, &QPushButton::clicked, this,
-            [this] { guard([this] { openFile(document_); }); });
+    connect(resumeDocument_, &QPushButton::clicked, this, [this] {
+        if (host_ && sumatra_)
+            showSumatra(host_);
+        else
+            guard([this] { openFile(document_); });
+    });
     bounds->addLayout(sourceHeader);
     docs_ = new QComboBox;
     docs_->setAccessibleName("已审阅文档");
@@ -1009,12 +1013,8 @@ void Sidebar::openFile(const QString& file, bool compatibilityPdf) {
     if (nativePdf && sumatra_ && sumatra_->isSource(p) && sumatra_->owns(host_) && sourceBound_ &&
         documentId_ == Store::fileIdentity(p)) {
         // Re-enter the current native reader with its zoom, viewport and selection intact.
-        if (IsIconic(host_))
-            ShowWindow(host_, SW_RESTORE);
-        SetForegroundWindow(host_);
         show();
-        follower_->align();
-        follower_->keepAbove();
+        showSumatra(host_);
         return;
     }
     if (ext == "pdf" && !nativePdf) {
@@ -1157,8 +1157,8 @@ void Sidebar::chooseWindow() {
         GetClassNameW(chosen, type, 48);
         if (wcscmp(type, L"SUMATRA_PDF_FRAME") == 0) {
             if (sumatra_ && sumatra_->owns(chosen) && sumatra_->isSource(document_)) {
-                bind(chosen);
-                SetForegroundWindow(chosen);
+                if (showSumatra(chosen))
+                    bind(chosen);
                 return;
             }
             auto displayed = caption(chosen);
@@ -1184,6 +1184,17 @@ void Sidebar::chooseWindow() {
         requestSelection();
     }
 }
+bool Sidebar::showSumatra(HWND reader) {
+    if (!sumatra_->present(reader, reinterpret_cast<HWND>(winId()))) {
+        status("无法显示 SumatraPDF 窗口，请重新打开原文");
+        return false;
+    }
+    if (reader == host_) {
+        follower_->align();
+        follower_->keepAbove();
+    }
+    return true;
+}
 void Sidebar::bind(HWND w) {
     ++selectionGeneration_;
     frozen_.reset();
@@ -1204,7 +1215,10 @@ void Sidebar::foreground(HWND w) {
         // A file picker or another application may still own the foreground. Match the
         // exact review copy in any Sumatra frame, never a filename or a foreground guess.
         auto reader = sumatra_->owns(w) ? w : sumatra_->window();
-        if (!reader || !FindWindowExW(reader, nullptr, L"SUMATRA_PDF_CANVAS", nullptr))
+        if (!reader || !IsWindowVisible(reader) ||
+            !FindWindowExW(reader, nullptr, L"SUMATRA_PDF_CANVAS", nullptr))
+            return;
+        if (!hiddenToTray_ && !showSumatra(reader))
             return;
         const bool current =
             sumatra_->isSource(opening_) && Store::fileIdentity(opening_) == documentId_;
@@ -1219,9 +1233,6 @@ void Sidebar::foreground(HWND w) {
         bind(reader);
         selection_->setText("已连接 SumatraPDF，选好原文后点开始选区批注");
         status("SumatraPDF · 高亮保存在审阅副本");
-        if (!hiddenToTray_ && !IsIconic(reader) &&
-            GetForegroundWindow() == reinterpret_cast<HWND>(winId()))
-            SetForegroundWindow(reader);
         if (!pendingPdfNote_.isEmpty()) {
             auto id = std::exchange(pendingPdfNote_, {});
             if (!hiddenToTray_ && id == selected_)
@@ -1552,7 +1563,9 @@ void Sidebar::updateControls() {
     docs_->setEnabled(!running);
     const bool canReopen = !host_ && opening_.isEmpty() && !running && !documentId_.isEmpty() &&
                            Store::fileIdentity(document_) == documentId_;
-    resumeDocument_->setVisible(canReopen);
+    const bool connectedPdf = host_ && sumatra_ && sumatra_->owns(host_);
+    resumeDocument_->setText(connectedPdf ? "显示 PDF" : "重新打开原文");
+    resumeDocument_->setVisible(canReopen || connectedPdf);
     if (!host_ && !running) {
         if (canReopen)
             selection_->setText("点「重新打开原文」可继续录音");
@@ -2234,9 +2247,8 @@ void Sidebar::goTo() {
     voice::Selection s{n->document.toStdWString(), n->host.toStdWString(), n->location.toStdWString(),
                        n->quote.toStdWString(), n->token.toStdWString()};
     if (sumatra_ && sumatra_->owns(host_)) {
-        if (IsIconic(host_))
-            ShowWindow(host_, SW_RESTORE);
-        SetForegroundWindow(host_);
+        if (!showSumatra(host_))
+            return;
         status(sumatra_->reveal(host_, s) ? "已定位到 SumatraPDF 原文"
                                           : "这条 PDF 批注的版本或位置已变化");
         return;

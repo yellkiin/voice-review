@@ -269,6 +269,45 @@ void nativeOpen(const QString& path, const QString& project) {
     panel.openFile(path);
     spin(300);
     require(!IsIconic(reader) && reader == review.window(), "reopening did not restore same PDF");
+    MONITORINFO display{sizeof(display)};
+    GetMonitorInfoW(MonitorFromWindow(reader, MONITOR_DEFAULTTONEAREST), &display);
+    auto work = display.rcWork;
+    const auto stranded = [&] {
+        SetWindowPos(reader, nullptr, work.right - 9, work.top, 788, work.bottom - work.top,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+        spin(100);
+    };
+    auto readable = [&] {
+        RECT canvas{};
+        auto child = FindWindowExW(reader, nullptr, L"SUMATRA_PDF_CANVAS", nullptr);
+        return child && GetWindowRect(child, &canvas) && !IsIconic(reader) && IsWindowVisible(reader) &&
+               canvas.left >= work.left && canvas.right <= work.right && canvas.top >= work.top &&
+               canvas.bottom <= work.bottom && canvas.left < canvas.right && canvas.top < canvas.bottom;
+    };
+    stranded();
+    panel.openFile(path);
+    spin(150);
+    require(review.window() == reader && readable(), "reopening an attached reader left it off-screen");
+    stranded();
+    panel.findChild<QPushButton*>("locateOriginal")->click();
+    spin(150);
+    require(review.window() == reader && readable(), "locating a note left the reader off-screen");
+    auto* showReader = panel.findChild<QPushButton*>("resumeDocument");
+    require(showReader && !showReader->isHidden(), "no way to bring the connected PDF to the front");
+    ShowWindow(reader, SW_MINIMIZE);
+    spin(100);
+    showReader->click();
+    spin(150);
+    require(review.window() == reader && readable(), "show PDF did not restore the linked window");
+    SetWindowPos(reader, nullptr, work.left + 42, work.top + 50, 562, 481,
+                 SWP_NOZORDER | SWP_NOACTIVATE);
+    spin(100);
+    RECT before{}, after{};
+    GetWindowRect(reader, &before);
+    panel.openFile(path);
+    spin(100);
+    GetWindowRect(reader, &after);
+    require(EqualRect(&before, &after), "normal reader placement should be preserved");
     auto closeReader = [&] {
         auto w = review.window();
         require(w, "native reader vanished before close");

@@ -31,6 +31,7 @@ class SumatraReview {
     ~SumatraReview();
     bool owns(HWND frame) const;
     HWND window() const;
+    bool present(HWND frame, HWND sidebar) const;
     bool isSource(const QString& file) const;
     void open(const QList<voice::Selection>& notes);
     std::optional<voice::Selection> capture(HWND frame);

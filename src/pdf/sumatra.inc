@@ -439,6 +439,43 @@ HWND SumatraReview::window() const {
         reinterpret_cast<LPARAM>(&found));
     return found.second;
 }
+bool SumatraReview::present(HWND frame, HWND sidebar) const {
+    if (!owns(frame))
+        return false;
+    if (IsIconic(frame))
+        ShowWindow(frame, SW_RESTORE);
+    else if (!IsWindowVisible(frame))
+        ShowWindow(frame, SW_SHOWNOACTIVATE);
+
+    // Sumatra remembers a separate placement for each PDF. Even a few pixels of
+    // invisible resize border can make an old placement intersect a live monitor.
+    MONITORINFO monitor{sizeof(monitor)};
+    RECT rect{};
+    if (!GetWindowRect(frame, &rect) ||
+        !GetMonitorInfoW(MonitorFromWindow(frame, MONITOR_DEFAULTTONEAREST), &monitor))
+        return false;
+    const int border = GetSystemMetricsForDpi(SM_CXSIZEFRAME, GetDpiForWindow(frame)) +
+                       GetSystemMetricsForDpi(SM_CXPADDEDBORDER, GetDpiForWindow(frame));
+    auto bounds = monitor.rcWork;
+    InflateRect(&bounds, border, border);
+    const bool fits = rect.left >= bounds.left && rect.right <= bounds.right && rect.top >= bounds.top &&
+                      rect.bottom <= bounds.bottom;
+    if (!fits) {
+        if (!GetMonitorInfoW(MonitorFromWindow(sidebar, MONITOR_DEFAULTTONEAREST), &monitor))
+            return false;
+        const auto work = monitor.rcWork;
+        const auto availableWidth = work.right - work.left, availableHeight = work.bottom - work.top;
+        const auto width = std::min(rect.right - rect.left, availableWidth);
+        const auto height = std::min(rect.bottom - rect.top, availableHeight);
+        const auto x = work.left + (availableWidth - width) / 2;
+        const auto y = work.top + (availableHeight - height) / 2;
+        if (!SetWindowPos(frame, HWND_TOP, x, y, width, height, SWP_NOACTIVATE | SWP_NOOWNERZORDER))
+            return false;
+    }
+    if (GetForegroundWindow() != frame)
+        SetForegroundWindow(frame);
+    return IsWindowVisible(frame) && !IsIconic(frame);
+}
 QString SumatraReview::workingFile() const {
     return data_->mirror;
 }
@@ -456,8 +493,6 @@ void SumatraReview::open(const QList<voice::Selection>& notes) {
     d.notes = notes;
     if (existing) {
         nativeCommand(existing, "[CmdReloadDocument]");
-        ShowWindow(existing, SW_RESTORE);
-        SetForegroundWindow(existing);
         return;
     }
     QProcess launch;

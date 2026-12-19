@@ -79,6 +79,20 @@ def pick_pdf(panel, pid, source):
             return edits[-1] if edits else None
         try:
             field = wait_for(filename)
+            if win32gui.GetForegroundWindow() != picker:
+                # Give the file picker the same focus as a user's click on its edit field.
+                l, t, r, b = win32gui.GetWindowRect(field)
+                spot = ((l + r) // 2, (t + b) // 2)
+                assert win32gui.WindowFromPoint(spot) == field
+                original = win32api.GetCursorPos()
+                win32api.SetCursorPos(spot)
+                try:
+                    win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, 0, 0)
+                    win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0)
+                    wait_for(lambda: win32gui.GetForegroundWindow() == picker, 2)
+                finally:
+                    if win32api.GetCursorPos() == spot:
+                        win32api.SetCursorPos(original)
             win32gui.SendMessage(field, win32con.WM_SETTEXT, 0, str(source))
             win32gui.PostMessage(picker, win32con.WM_COMMAND, win32con.IDOK, 0)
             wait_for(lambda: not win32gui.IsWindowVisible(picker))
@@ -183,10 +197,52 @@ def check_highlights(mirror):
         assert len(hits) == 2 and first.y0 <= hits[0] <= first.y1 and second.y0 <= hits[1] <= second.y1, hits
 
 
-def run(application, directory, window_only):
+def seed_lost_monitor(project):
+    # A previous monitor leaves just nine pixels on the right edge. Sumatra considers
+    # this valid, even though the whole canvas is outside the visible desktop.
+    profile = project / "pdf-review/sumatra-profile-v1"
+    profile.mkdir(parents=True)
+    work = max((win32api.GetMonitorInfo(h)["Work"] for h, _, _ in win32api.EnumDisplayMonitors()),
+               key=lambda area: area[2])
+    x, y = work[2] - 9, work[1]
+    (profile / "SumatraPDF-settings.txt").write_text(
+        "FullPathInTitle = true\nUseTabs = false\nReuseInstance = false\nRestoreSession = false\n"
+        "DefaultDisplayMode = continuous\nDefaultZoom = fit page\nWindowState = 1\n"
+        f"WindowPos = {x} {y} 788 {work[3] - y}\n", encoding="utf-8")
+
+
+def check_open(reader, panel):
+    # No restore, reposition, foreground or click in the reader until all checks pass.
+    def presented():
+        if (not win32gui.IsWindowVisible(reader) or win32gui.IsIconic(reader)
+                or win32gui.GetForegroundWindow() != reader):
+            return False
+        work = win32api.GetMonitorInfo(win32api.MonitorFromWindow(panel))["Work"]
+        canvas = win32gui.FindWindowEx(reader, 0, "SUMATRA_PDF_CANVAS", None)
+        if not canvas:
+            return False
+        l, t, r, b = win32gui.GetWindowRect(canvas)
+        if not (work[0] <= l < r <= work[2] and work[1] <= t < b <= work[3]):
+            return False
+        center = ((l + r) // 2, (t + b) // 2)
+        return win32gui.GetAncestor(win32gui.WindowFromPoint(center), 2) == reader
+
+    control(panel, "ready")
+    try:
+        wait_for(presented, 4)
+    except AssertionError as exc:
+        raise AssertionError(f"Reader not automatically presented: rect={win32gui.GetWindowRect(reader)}, "
+                             f"foreground={win32gui.GetForegroundWindow() == reader}, "
+                             f"work={win32api.GetMonitorInfo(win32api.MonitorFromWindow(panel))['Work']}") from exc
+    print("PASS reader came to foreground with visible canvas:", win32gui.GetWindowRect(reader))
+
+
+def run(application, directory, window_only, stale_position):
     source, project = directory / "同页重复.pdf", directory / "review"
     db = project / "review.sqlite3"
     synthetic_pdf(source)
+    if stale_position:
+        seed_lost_monitor(project)
     digest = hashlib.sha256(source.read_bytes()).digest()
     env = dict(os.environ)
     sdk = Path(__file__).resolve().parents[2] / ".deps"
@@ -211,17 +267,9 @@ def run(application, directory, window_only):
             mirror = wait_for(lambda: next(project.glob("pdf-review/*/*.pdf"), None))
             reader = wait_for(lambda: window_where(lambda h: win32gui.GetClassName(h) == "SUMATRA_PDF_FRAME"
                                                    and str(mirror).lower() in win32gui.GetWindowText(h).lower()))
-            win32gui.ShowWindow(reader, win32con.SW_RESTORE)
-            # Leave space for the full sidebar so the note list is visible on the second launch.
-            work = win32api.GetMonitorInfo(win32api.MonitorFromWindow(reader))["Work"]
-            win32gui.SetWindowPos(reader, 0, work[0] + 10, work[1] + 20,
-                                  (work[2] - work[0]) // 2, work[3] - work[1] - 45, win32con.SWP_NOZORDER)
-            # Wait for the private viewer's canvas before activating a newly-created frame.
             wait_for(lambda: win32gui.FindWindowEx(reader, 0, "SUMATRA_PDF_CANVAS", None))
             if window_only:
-                # Binding must work without a click in the viewer or relaunching the sidebar.
-                control(panel, "ready")
-                focus_reader(reader)
+                check_open(reader, panel)
                 select_second(reader)
                 control(panel, "ready")
                 win32gui.ShowWindow(reader, win32con.SW_MAXIMIZE)
@@ -241,6 +289,11 @@ def run(application, directory, window_only):
                 assert hashlib.sha256(source.read_bytes()).digest() == digest
                 print("PASS Open File dialog, Sumatra auto-bind, selection, minimize, restore, original unchanged")
                 return
+            # The separate microphone test needs space for the expanded note list.
+            win32gui.ShowWindow(reader, win32con.SW_RESTORE)
+            work = win32api.GetMonitorInfo(win32api.MonitorFromWindow(reader))["Work"]
+            win32gui.SetWindowPos(reader, 0, work[0] + 10, work[1] + 20,
+                                  (work[2] - work[0]) // 2, work[3] - work[1] - 45, win32con.SWP_NOZORDER)
             focus_reader(reader)
             control(panel, "ready")
             if attempt == 0:
@@ -286,7 +339,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("application", type=Path)
     parser.add_argument("--window-only", action="store_true", help="Exercise the file picker without recording")
+    parser.add_argument("--lost-monitor", action="store_true", help="Start with only nine pixels on screen")
     args = parser.parse_args()
     ctypes.windll.user32.SetThreadDpiAwarenessContext(ctypes.c_void_p(-4))
     with tempfile.TemporaryDirectory(prefix="VoiceReview-Sumatra-Sidebar-") as name:
-        run(args.application.resolve(), Path(name), args.window_only)
+        run(args.application.resolve(), Path(name), args.window_only or args.lost_monitor, args.lost_monitor)
